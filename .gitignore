@@ -1,0 +1,14 @@
+node_modules/
+dist/
+android-apk/build/
+*.apk
+*.apk.idsig
+*.jks
+*.tsbuildinfo
+.classpath
+.project
+.vscode/
+.env
+.env.*
+!.env.example
+.DS_Store

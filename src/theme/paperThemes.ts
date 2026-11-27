@@ -17,15 +17,15 @@ export interface ThemePalette {
 export const PAPER_THEMES: Record<PaperTheme, ThemePalette> = {
   'oled-dark': {
     id: 'oled-dark',
-    label: 'OLED Dark',
-    canvasBg: '#0b0d13',
-    workspaceBg: '#06070b',
-    gridLine: 'rgba(148, 163, 184, 0.11)',
-    ruledMargin: 'rgba(244, 63, 94, 0.25)',
-    surfaceBg: 'rgba(17, 24, 39, 0.92)',
-    surfaceBorder: 'rgba(75, 85, 99, 0.45)',
-    textPrimary: '#f3f4f6',
-    textMuted: '#9ca3af',
+    label: 'OLED Studio',
+    canvasBg: '#0b0e16',
+    workspaceBg: '#06080d',
+    gridLine: 'rgba(148, 163, 184, 0.105)',
+    ruledMargin: 'rgba(244, 63, 94, 0.26)',
+    surfaceBg: 'rgba(15, 20, 32, 0.94)',
+    surfaceBorder: 'rgba(255, 255, 255, 0.08)',
+    textPrimary: '#f8fafc',
+    textMuted: '#94a3b8',
     isDark: true,
   },
   light: {
@@ -33,9 +33,9 @@ export const PAPER_THEMES: Record<PaperTheme, ThemePalette> = {
     label: 'Crisp Paper',
     canvasBg: '#ffffff',
     workspaceBg: '#eef2f6',
-    gridLine: 'rgba(100, 116, 139, 0.16)',
+    gridLine: 'rgba(100, 116, 139, 0.15)',
     ruledMargin: 'rgba(244, 63, 94, 0.28)',
-    surfaceBg: 'rgba(255, 255, 255, 0.94)',
+    surfaceBg: 'rgba(255, 255, 255, 0.95)',
     surfaceBorder: 'rgba(203, 213, 225, 0.85)',
     textPrimary: '#0f172a',
     textMuted: '#64748b',
@@ -43,12 +43,12 @@ export const PAPER_THEMES: Record<PaperTheme, ThemePalette> = {
   },
   warm: {
     id: 'warm',
-    label: 'Warm Notebook',
-    canvasBg: '#fbf7ee',
-    workspaceBg: '#efe9dc',
-    gridLine: 'rgba(120, 113, 108, 0.16)',
+    label: 'Editorial Cream',
+    canvasBg: '#fbf8f1',
+    workspaceBg: '#eee8db',
+    gridLine: 'rgba(120, 113, 108, 0.155)',
     ruledMargin: 'rgba(225, 29, 72, 0.24)',
-    surfaceBg: 'rgba(253, 250, 243, 0.95)',
+    surfaceBg: 'rgba(253, 250, 243, 0.96)',
     surfaceBorder: 'rgba(214, 206, 190, 0.9)',
     textPrimary: '#1c1917',
     textMuted: '#78716c',
@@ -56,18 +56,13 @@ export const PAPER_THEMES: Record<PaperTheme, ThemePalette> = {
   },
 };
 
-/**
- * Samsung Notes-style Smart Ink Auto-Inversion:
- * 'ink' strokes render crisp off-white on OLED Dark paper and deep charcoal on Light/Warm paper
- * (and automatically normalize to dark ink when exporting white-paper PDFs).
- */
 export const SEMANTIC_INK_HEX: Record<
   SemanticInkColor,
   { light: string; dark: string; label: string; swatch: string }
 > = {
   ink: {
-    light: '#111827',
-    dark: '#f3f4f6',
+    light: '#0f172a',
+    dark: '#f8fafc',
     label: 'Adaptive Ink',
     swatch: '#94a3b8',
   },
@@ -116,6 +111,8 @@ export function resolveInkColor(
 export const PAPER_TEMPLATE_LABELS: Record<PaperTemplate, string> = {
   grid: 'Math Grid',
   ruled: 'Ruled Lines',
+  cornell: 'Cornell Study',
+  isometric: 'Isometric 3D',
   dotted: 'Dot Matrix',
   blank: 'Blank Sheet',
 };

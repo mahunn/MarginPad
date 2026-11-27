@@ -21,6 +21,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
   preferredModel: 'gemini-4-hydrogen',
   useServerProxy: true,
+  ollamaEnabled: true,
+  ollamaUrl: 'http://192.168.1.92:11434',
+  ollamaModel: 'qwen2.5vl:3b',
   penOnlyMode: false, // Auto-enables on first S Pen contact or manually in toolbar
   holdToShapeEnabled: true,
   defaultPaperTheme: 'oled-dark',
@@ -51,9 +54,24 @@ async function cleanupStrictModeDuplicates(): Promise<void> {
     }
   }
 
-  // 2. If StrictMode seeded two 'Algebra Sandbox — Try AI Mentor' notes, remove only an untouched duplicate
-  const sandboxNotes = await db.notes
+  // 2. Clean up legacy verbose starter titles & onboarding text boxes from v1
+  const allBlocks = await db.blocks.toArray();
+  for (const b of allBlocks) {
+    if (b.type === 'text' && b.content.startsWith('Welcome to Notepad-AI!')) {
+      await db.blocks.delete(b.id);
+    }
+  }
+
+  const legacyTitledNotes = await db.notes
     .filter((n) => n.title === 'Algebra Sandbox — Try AI Mentor')
+    .toArray();
+  for (const n of legacyTitledNotes) {
+    await db.notes.update(n.id, { title: 'Algebra Sandbox' });
+  }
+
+  // 3. If StrictMode seeded two 'Algebra Sandbox' notes, remove only an untouched duplicate
+  const sandboxNotes = await db.notes
+    .filter((n) => n.title === 'Algebra Sandbox')
     .toArray();
   if (sandboxNotes.length > 1) {
     const withCounts = await Promise.all(
@@ -91,6 +109,34 @@ async function runEnsureInitialized(): Promise<string> {
   const existingSettings = await db.settings.get('singleton');
   if (!existingSettings) {
     await db.settings.put(DEFAULT_SETTINGS);
+  } else {
+    const patch: Partial<AppSettings> = {};
+    if (existingSettings.preferredModel !== 'gemini-4-hydrogen') {
+      patch.preferredModel = 'gemini-4-hydrogen';
+    }
+    if (existingSettings.ollamaUrl === undefined) {
+      patch.ollamaEnabled = true;
+      patch.ollamaUrl = 'http://192.168.1.92:11434';
+      patch.ollamaModel = 'qwen2.5vl:3b';
+    }
+    if (Object.keys(patch).length > 0) {
+      await db.settings.update('singleton', patch);
+    }
+  }
+
+  // One-time upgrade to infinite 4-way canvas for existing notes
+  try {
+    if (!localStorage.getItem('mp_infinite_default_v1')) {
+      const existingNotes = await db.notes.toArray();
+      for (const n of existingNotes) {
+        if (n.layoutMode !== 'infinite') {
+          await db.notes.update(n.id, { layoutMode: 'infinite' });
+        }
+      }
+      localStorage.setItem('mp_infinite_default_v1', '1');
+    }
+  } catch {
+    // ignore storage errors
   }
 
   const noteCount = await db.notes.count();
@@ -128,37 +174,21 @@ async function runEnsureInitialized(): Promise<string> {
   const welcomeNote: Note = {
     id: welcomeNoteId,
     folderId: mathFolderId,
-    title: 'Algebra Sandbox — Try AI Mentor',
-    tags: ['algebra', 'practice'],
+    title: 'Algebra Sandbox',
+    tags: ['algebra'],
     isPinned: true,
-    layoutMode: 'vertical',
+    layoutMode: 'infinite',
     paperTemplate: 'grid',
     paperTheme: 'oled-dark',
     liveMentorEnabled: true,
     mentorMode: 'hint',
-    searchIndexText: 'Solve 3x - 2(x - 4) = 11 -> 3x - 2x - 8 = 11',
+    searchIndexText: '2(x - 3) = 10 -> 2x - 3 = 10',
     pageHeight: 1600,
     createdAt: now,
     updatedAt: now,
   };
 
   await db.notes.add(welcomeNote);
-
-  // Add a clean intro text card at top of the starter note
-  const introBlock: CanvasBlock = {
-    id: uid('blk'),
-    noteId: welcomeNoteId,
-    type: 'text',
-    x: 60,
-    y: 44,
-    width: 680,
-    height: 112,
-    content:
-      'Welcome to Notepad-AI!\n• Write with your S Pen or mouse anywhere below.\n• Lasso-circle equations (or toggle Live Mentor) to spot exact step mistakes with clean Ghost Ink overlays.',
-    createdAt: now,
-    updatedAt: now,
-  };
-  await db.blocks.add(introBlock);
 
   // Seed realistic handwritten strokes for:
   // Line 1: 2(x - 3) = 10
@@ -282,8 +312,9 @@ function buildStarterEquationStrokes(noteId: string, baseTime: number): Stroke[]
         }
         const xs = pts.map((p) => p[0]);
         const ys = pts.map((p) => p[1]);
+        const isFlawChar = tOffset === 50 && ch === '3';
         out.push({
-          id: uid('stk'),
+          id: uid(isFlawChar ? 'stk_demo_flaw' : 'stk_demo'),
           noteId,
           tool: 'pen',
           semanticColor: 'ink',
@@ -314,10 +345,12 @@ export async function createQuickNote(
   const note: Note = {
     id: uid('note'),
     folderId,
-    title: overrides?.title ?? `Quick Note — ${new Date(now).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`,
+    title:
+      overrides?.title ??
+      `Untitled · ${new Date(now).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`,
     tags: [],
     isPinned: false,
-    layoutMode: overrides?.layoutMode ?? 'vertical',
+    layoutMode: overrides?.layoutMode ?? 'infinite',
     paperTemplate: overrides?.paperTemplate ?? settings.defaultPaperTemplate,
     paperTheme: overrides?.paperTheme ?? settings.defaultPaperTheme,
     liveMentorEnabled: false,

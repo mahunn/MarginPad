@@ -59,7 +59,6 @@ export async function importPdfToNote(
   startY = 120
 ): Promise<number> {
   const pdfjs = await import('pdfjs-dist');
-  // Use CDN worker matching installed pdfjs version or inline fallback
   pdfjs.GlobalWorkerOptions.workerSrc = new URL(
     'pdfjs-dist/build/pdf.worker.min.mjs',
     import.meta.url
@@ -119,6 +118,29 @@ export async function importPdfToNote(
     await updateNote(note.id, { pageHeight: cursorY + 400 });
   }
   return pageCount;
+}
+
+function wrapCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const result: string[] = [];
+  for (const rawLine of text.split('\n')) {
+    const words = rawLine.split(/\s+/);
+    let currentLine = '';
+    for (const word of words) {
+      const candidate = currentLine ? `${currentLine} ${word}` : word;
+      if (ctx.measureText(candidate).width > maxWidth && currentLine) {
+        result.push(currentLine);
+        currentLine = word;
+      } else {
+        currentLine = candidate;
+      }
+    }
+    result.push(currentLine);
+  }
+  return result;
 }
 
 /**
@@ -187,7 +209,7 @@ export async function exportNoteToPdf(
       forceWhiteExport: true,
     });
 
-    // Draw image/pdf/text blocks
+    // Draw image/pdf/text/checklist/practice-card blocks
     for (const block of blocks) {
       if (block.y + block.height < topY || block.y > topY + sliceHeight) continue;
       if ((block.type === 'image' || block.type === 'pdf-page') && block.assetId) {
@@ -195,16 +217,80 @@ export async function exportNoteToPdf(
         if (img) {
           ctx.drawImage(img, block.x, block.y, block.width, block.height);
         }
+      } else if (block.type === 'practice-card' && block.practiceMeta) {
+        ctx.save();
+        ctx.fillStyle = '#f8fafc';
+        ctx.strokeStyle = '#c7d2fe';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(block.x, block.y, block.width, 118, 12);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#4f46e5';
+        ctx.font = 'bold 12px Inter, sans-serif';
+        ctx.fillText(
+          `Practice · ${block.practiceMeta.categoryTitle}`,
+          block.x + 14,
+          block.y + 22
+        );
+
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '15px Inter, sans-serif';
+        const cleanPrompt = block.practiceMeta.promptLatexOrText
+          .replace(/\\text\{([^}]*)\}/g, '$1')
+          .replace(/\\quad/g, '  ');
+        ctx.fillText(cleanPrompt, block.x + 14, block.y + 52);
+
+        ctx.fillStyle = '#64748b';
+        ctx.font = '12px Inter, sans-serif';
+        ctx.fillText(`Hint: ${block.practiceMeta.hint}`, block.x + 14, block.y + 82);
+        if (block.practiceMeta.revealedAnswer) {
+          ctx.fillStyle = '#059669';
+          ctx.fillText(
+            `Answer: ${block.practiceMeta.answerLatex}`,
+            block.x + 14,
+            block.y + 102
+          );
+        }
+        ctx.restore();
+      } else if (block.type === 'math-card' || block.type === 'graph-card') {
+        ctx.save();
+        ctx.fillStyle = '#f8fafc';
+        ctx.strokeStyle = '#c7d2fe';
+        ctx.lineWidth = 1.5;
+        const lines = (block.graphLatex || block.content || '').split('\n').filter(Boolean);
+        const boxH = Math.max(64, 36 + lines.length * 24);
+        ctx.beginPath();
+        ctx.roundRect(block.x, block.y, block.width, boxH, 10);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#4f46e5';
+        ctx.font = 'bold 11px Inter, sans-serif';
+        ctx.fillText(
+          block.type === 'graph-card' ? '2D Function Graph' : 'LaTeX Equation Card',
+          block.x + 12,
+          block.y + 18
+        );
+
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '14px Inter, sans-serif';
+        lines.forEach((line, idx) => {
+          ctx.fillText(line, block.x + 12, block.y + 42 + idx * 22);
+        });
+        ctx.restore();
       } else if (block.type === 'text' || block.type === 'checklist') {
         ctx.save();
         ctx.fillStyle = '#0f172a';
         ctx.font = '15px Inter, sans-serif';
-        const lines =
+        const rawText =
           block.type === 'checklist'
-            ? (block.checklistItems ?? []).map(
-                (it) => `${it.checked ? '[x]' : '[ ]'} ${it.text}`
-              )
-            : block.content.split('\n');
+            ? (block.checklistItems ?? [])
+                .map((it) => `${it.checked ? '[x]' : '[ ]'} ${it.text}`)
+                .join('\n')
+            : block.content;
+        const lines = wrapCanvasText(ctx, rawText, Math.max(120, block.width - 20));
         lines.forEach((line, idx) => {
           ctx.fillText(line, block.x + 10, block.y + 24 + idx * 22);
         });
@@ -230,6 +316,12 @@ export async function exportNoteToPdf(
   }
 
   const safeTitle = note.title.replace(/[^a-z0-9-_]+/gi, '_').slice(0, 48) || 'note';
+  const androidBridge = (window as any).MarginPadAndroid;
+  if (androidBridge?.saveBase64File) {
+    const dataUri = pdf.output('datauristring');
+    androidBridge.saveBase64File(dataUri, `${safeTitle}.pdf`, 'application/pdf');
+    return;
+  }
   pdf.save(`${safeTitle}.pdf`);
 }
 

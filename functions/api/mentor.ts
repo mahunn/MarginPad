@@ -18,7 +18,11 @@ export const onRequestPost = async (context: {
       model?: string;
       systemInstruction?: string;
       input?: unknown;
-      responseFormat?: unknown;
+      responseFormat?: {
+        type?: string;
+        mime_type?: string;
+        schema?: Record<string, unknown>;
+      };
     };
 
     const apiKey = body.apiKey || context.env.GEMINI_API_KEY;
@@ -36,18 +40,75 @@ export const onRequestPost = async (context: {
       );
     }
 
+    const model = body.model || 'gemini-4-hydrogen';
     const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
-    const interaction = await ai.interactions.create({
-      model: (body.model as any) || 'gemini-4-hydrogen',
-      system_instruction: body.systemInstruction,
-      input: body.input as any,
-      response_format: body.responseFormat as any,
-      store: false,
-    });
+    const isGemma = model.startsWith('gemma-');
+
+    const runGenerateContent = async () => {
+      const schema = body.responseFormat?.schema;
+      const schemaPrompt = `${body.systemInstruction || ''}\n\nIMPORTANT: Respond with ONLY valid JSON matching this JSON schema:\n${JSON.stringify(schema || {})}`;
+      const parts: any[] = [];
+      if (isGemma) {
+        parts.push({ text: schemaPrompt });
+      }
+      if (Array.isArray(body.input)) {
+        for (const item of body.input as any[]) {
+          if (item && item.type === 'image') {
+            parts.push({
+              inlineData: {
+                data: item.data,
+                mimeType: item.mime_type || 'image/png',
+              },
+            });
+          } else if (item && item.text) {
+            parts.push({ text: String(item.text) });
+          }
+        }
+      } else {
+        parts.push({ text: String(body.input ?? '') });
+      }
+
+      const resp = await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts }],
+        config: isGemma
+          ? { temperature: 0.1 }
+          : {
+              systemInstruction: body.systemInstruction,
+              responseMimeType: 'application/json',
+              responseJsonSchema: schema,
+              temperature: 0.1,
+            },
+      });
+      return resp.text ?? '{}';
+    };
+
+    let outputText = '{}';
+    if (isGemma) {
+      outputText = await runGenerateContent();
+    } else {
+      try {
+        const interaction = await ai.interactions.create({
+          model: model as any,
+          system_instruction: body.systemInstruction,
+          input: body.input as any,
+          response_format: body.responseFormat as any,
+          store: false,
+        });
+        outputText = interaction.output_text ?? '{}';
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/429|rate limit|quota|resource_exhausted|api_key_invalid|invalid api key/i.test(msg)) {
+          outputText = await runGenerateContent();
+        } else {
+          throw err;
+        }
+      }
+    }
 
     return new Response(
       JSON.stringify({
-        outputText: interaction.output_text ?? '{}',
+        outputText,
       }),
       {
         status: 200,

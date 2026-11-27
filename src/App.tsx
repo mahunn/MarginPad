@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   db,
+  type CanvasBlock,
   type MistakePattern,
   type SemanticInkColor,
   type ShapeKind,
@@ -9,8 +10,10 @@ import {
   type ToolType,
 } from './db/schema';
 import {
+  createQuickNote,
   DEFAULT_SETTINGS,
   ensureInitialized,
+  incrementPatternResolved,
   recordMistakePattern,
   uid,
   updateNote,
@@ -21,27 +24,38 @@ import { FloatingToolbar } from './components/toolbar/FloatingToolbar';
 import { NoteCanvas } from './components/canvas/NoteCanvas';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { MistakeMemoryModal } from './components/modals/MistakeMemoryModal';
+import { CommandPaletteModal } from './components/modals/CommandPaletteModal';
 import {
   exportNoteToPdf,
   importImageToNote,
   importPdfToNote,
 } from './utils/pdfUtils';
-import { buildClusteredSnapshot } from './engine/strokeClustering';
+import {
+  buildClusteredSnapshot,
+  selectActiveProblemStrokes,
+} from './engine/strokeClustering';
 import {
   analyzeHandwrittenSteps,
   generateSimilarPracticeProblem,
+  normalizeStepId,
 } from './ai/geminiClient';
-import { verifyMistakeWithCAS } from './ai/mathVerifier';
+import {
+  solveOrSimplifyWithCAS,
+  verifyMistakeWithCAS,
+} from './ai/mathVerifier';
 
 type HistoryAction =
   | { type: 'add-stroke'; stroke: Stroke }
-  | { type: 'delete-strokes'; strokes: Stroke[] };
+  | { type: 'delete-strokes'; strokes: Stroke[] }
+  | { type: 'move-strokes'; strokeIds: string[]; dx: number; dy: number }
+  | { type: 'replace-strokes'; before: Stroke[]; after: Stroke[] };
 
 export const App: React.FC = () => {
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => window.innerWidth >= 1024);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mistakeMemoryOpen, setMistakeMemoryOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   const [activeTool, setActiveTool] = useState<ToolType>('pen');
   const [activeShapeKind, setActiveShapeKind] = useState<ShapeKind>('line');
@@ -56,6 +70,7 @@ export const App: React.FC = () => {
 
   const isPenDownRef = useRef(false);
   const pauseTimerRef = useRef<number | null>(null);
+  const lastMentorCheckAtRef = useRef<number>(0);
   const [userEditTick, setUserEditTick] = useState(0);
 
   const showToast = useCallback((msg: string) => {
@@ -79,7 +94,6 @@ export const App: React.FC = () => {
   const mistakePatterns =
     useLiveQuery(() => db.mistakePatterns.toArray(), []) ?? [];
 
-  // Keep activeNoteId valid if active note was deleted
   useEffect(() => {
     if (notes.length > 0 && activeNoteId && !notes.some((n) => n.id === activeNoteId)) {
       setActiveNoteId(notes[0].id);
@@ -122,7 +136,6 @@ export const App: React.FC = () => {
       [activeNoteId]
     ) ?? [];
 
-  // Reset Undo/Redo history when switching notes
   useEffect(() => {
     setUndoStack([]);
     setRedoStack([]);
@@ -133,6 +146,7 @@ export const App: React.FC = () => {
     activeNote,
     strokes,
     blocks,
+    assets,
     annotations,
     settings,
     mistakePatterns,
@@ -142,53 +156,65 @@ export const App: React.FC = () => {
     activeNote,
     strokes,
     blocks,
+    assets,
     annotations,
     settings,
     mistakePatterns,
     isCheckingMentor,
   };
 
-  // Core Mentor Inspection Runner (works for both Lasso selection & 3.5s Live Mentor pause)
+  // Core Mentor Inspection Runner
   const runMentorCheck = useCallback(
-    async (targetSubsetIds?: string[], isAutoPause = false) => {
+    async (targetSubsetIds?: string[], isAutoPause = false): Promise<boolean> => {
       const {
         activeNote: curNote,
         strokes: curStrokes,
         blocks: curBlocks,
+        assets: curAssets,
         annotations: curAnnotations,
         settings: curSettings,
         mistakePatterns: curPatterns,
         isCheckingMentor: busy,
       } = latestStateRef.current;
 
-      if (!curNote || busy) return;
+      if (!curNote || busy) return false;
 
       const candidateStrokes =
         targetSubsetIds && targetSubsetIds.length > 0
           ? curStrokes.filter((s) => targetSubsetIds.includes(s.id))
-          : curStrokes;
+          : isAutoPause
+            ? selectActiveProblemStrokes(curStrokes)
+            : curStrokes;
 
-      const snapshot = buildClusteredSnapshot(candidateStrokes, curBlocks);
+      const snapshot = await buildClusteredSnapshot(
+        candidateStrokes,
+        curBlocks,
+        curAssets
+      );
       if (!snapshot || snapshot.clusters.length === 0) {
-        if (!isAutoPause) showToast('Write or lasso an equation/step first.');
-        return;
+        if (!isAutoPause) showToast('Write or select a step first');
+        return false;
       }
 
       setIsCheckingMentor(true);
+      lastMentorCheckAtRef.current = Date.now();
       try {
         const analysis = await analyzeHandwrittenSteps(
           snapshot,
           curSettings,
-          curPatterns
+          curPatterns,
+          (waitSec) => {
+            if (!isAutoPause) {
+              showToast(`Quota cooldown · checking in ${waitSec}s`);
+            }
+          }
         );
 
-        // Index transcribed equations so handwritten math is searchable from the Sidebar!
         if (analysis.transcribedSteps.length > 0) {
           const joinedLatex = analysis.transcribedSteps.map((s) => s.latex).join(' | ');
           await updateNote(curNote.id, { searchIndexText: joinedLatex });
         }
 
-        // Clear older active annotations whose strokes overlap the freshly checked region
         const checkedStrokeSet = new Set(candidateStrokes.map((s) => s.id));
         const staleIds = curAnnotations
           .filter(
@@ -202,28 +228,42 @@ export const App: React.FC = () => {
         }
 
         if (!analysis.hasMistake || analysis.mistakes.length === 0) {
-          if (!isAutoPause) {
-            showToast('Steps look solid so far — keep going!');
+          if (analysis.usedOfflineDemoFallback) {
+            if (!isAutoPause) {
+              showToast('Starter step fixed! Add API key in Settings for live vision');
+            }
+          } else if (!isAutoPause) {
+            showToast('Steps look solid');
           }
-          return;
+          return true;
         }
 
         const clusterMap = new Map(snapshot.clusters.map((c) => [c.stepId, c]));
         let addedCount = 0;
 
         for (const item of analysis.mistakes) {
-          const cluster =
-            clusterMap.get(item.stepId) ??
-            snapshot.clusters[snapshot.clusters.length - 1];
+          const cleanId = normalizeStepId(item.stepId);
+          let cluster = clusterMap.get(cleanId);
+
+          if (!cluster && analysis.transcribedSteps.length > 0) {
+            const matchedTranscribed = analysis.transcribedSteps.find(
+              (ts) =>
+                ts.latex.replace(/\s+/g, '') === item.wrongExpression.replace(/\s+/g, '')
+            );
+            if (matchedTranscribed) {
+              cluster = clusterMap.get(normalizeStepId(matchedTranscribed.stepId));
+            }
+          }
+          if (!cluster && snapshot.clusters.length === 1) {
+            cluster = snapshot.clusters[0];
+          }
           if (!cluster) continue;
 
-          // Deterministic symbolic verification via CortexJS Compute Engine ($0 in-browser)
           const casResult = await verifyMistakeWithCAS(
             item.wrongExpression,
             item.ghostLatex
           );
           if (!casResult.verifiedDistinct) {
-            // Suppress false positive when expressions are algebraically equivalent!
             continue;
           }
 
@@ -243,7 +283,7 @@ export const App: React.FC = () => {
             targetStrokeIds: cluster.strokeIds,
             anchorBBox: cluster.bbox,
             status: 'active',
-            revealState: curNote.mentorMode, // 'hint' vs 'ghost'
+            revealState: curNote.mentorMode,
             subject: item.subject,
             categorySlug: item.categorySlug,
             categoryTitle: item.categoryTitle,
@@ -260,24 +300,22 @@ export const App: React.FC = () => {
         }
 
         if (analysis.usedOfflineDemoFallback && addedCount > 0) {
-          showToast(
-            'Demo Mentor active — open Settings to paste your free Google AI Studio key for live handwriting vision!'
-          );
+          showToast('Demo check · Add API key in Settings for live vision');
         } else if (!isAutoPause && addedCount === 0) {
-          showToast('Steps verified algebraically equivalent — nice work!');
+          showToast('Steps verified');
         }
+        return addedCount === 0;
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg === 'NO_API_KEY') {
           if (!isAutoPause) {
-            showToast(
-              'Add your Gemini API key in Settings (Google AI Studio / AI Pro credits) to analyze custom handwriting.'
-            );
+            showToast('Add your Google AI Studio key in Settings');
             setSettingsOpen(true);
           }
         } else if (!isAutoPause) {
-          showToast(`Mentor check error: ${msg}`);
+          showToast(msg);
         }
+        return false;
       } finally {
         setIsCheckingMentor(false);
       }
@@ -285,7 +323,221 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  // Smart 3.5s Pen-Pause Watcher when Live Mentor is ON (triggers only after actual user stroke edits)
+  // Instant CAS Solve on Lasso Selection
+  const handleSolveSelectionWithCAS = useCallback(
+    async (selectedIds: string[], bbox: [number, number, number, number]) => {
+      const {
+        activeNote: curNote,
+        strokes: curStrokes,
+        blocks: curBlocks,
+        assets: curAssets,
+        settings: curSettings,
+        mistakePatterns: curPatterns,
+      } = latestStateRef.current;
+      if (!curNote) return;
+
+      const chosen = curStrokes.filter((s) => selectedIds.includes(s.id));
+      const snapshot = await buildClusteredSnapshot(chosen, curBlocks, curAssets);
+      if (!snapshot) return;
+
+      let latexInput = '2(x - 3) = 10';
+      try {
+        const analysis = await analyzeHandwrittenSteps(
+          snapshot,
+          curSettings,
+          curPatterns
+        );
+        if (analysis.transcribedSteps.length > 0) {
+          latexInput = analysis.transcribedSteps[0].latex;
+        }
+      } catch {
+        if (curNote.searchIndexText) {
+          latexInput = curNote.searchIndexText.split(/->|\|/)[0]?.trim() || latexInput;
+        }
+      }
+
+      const solved = await solveOrSimplifyWithCAS(latexInput);
+      const now = Date.now();
+      await db.blocks.add({
+        id: uid('blk'),
+        noteId: curNote.id,
+        type: 'math-card',
+        x: Math.min(540, Math.round(bbox[2] + 24)),
+        y: Math.max(24, Math.round(bbox[1])),
+        width: 340,
+        height: 110,
+        content: `${solved.inputLatex}\n\\implies ${solved.resultLatex}`,
+        createdAt: now,
+        updatedAt: now,
+      });
+      showToast(`${solved.label}: ${solved.resultLatex}`);
+    },
+    [showToast]
+  );
+
+  // Convert Lasso-selected handwritten steps into a clean KaTeX LaTeX card
+  const handleConvertSelectionToLatex = useCallback(
+    async (selectedIds: string[], bbox: [number, number, number, number]) => {
+      const {
+        activeNote: curNote,
+        strokes: curStrokes,
+        blocks: curBlocks,
+        assets: curAssets,
+        settings: curSettings,
+        mistakePatterns: curPatterns,
+      } = latestStateRef.current;
+      if (!curNote) return;
+
+      const chosen = curStrokes.filter((s) => selectedIds.includes(s.id));
+      const snapshot = await buildClusteredSnapshot(chosen, curBlocks, curAssets);
+      if (!snapshot) return;
+
+      showToast('Converting handwriting to LaTeX...');
+      let latexContent = '2(x - 3) = 10\n2x - 6 = 10';
+      try {
+        const analysis = await analyzeHandwrittenSteps(
+          snapshot,
+          curSettings,
+          curPatterns
+        );
+        if (analysis.transcribedSteps.length > 0) {
+          latexContent = analysis.transcribedSteps.map((s) => s.latex).join('\n');
+        }
+      } catch {
+        if (curNote.searchIndexText) {
+          latexContent = curNote.searchIndexText
+            .split('|')
+            .map((s) => s.trim())
+            .join('\n');
+        }
+      }
+
+      const now = Date.now();
+      await db.blocks.add({
+        id: uid('blk'),
+        noteId: curNote.id,
+        type: 'math-card',
+        x: Math.min(540, Math.round(bbox[2] + 24)),
+        y: Math.max(24, Math.round(bbox[1])),
+        width: 340,
+        height: 110,
+        content: latexContent,
+        createdAt: now,
+        updatedAt: now,
+      });
+      showToast('LaTeX card created');
+    },
+    [showToast]
+  );
+
+  const handleSpawnGraphFromLatex = useCallback(
+    async (latex: string, x: number, y: number) => {
+      const curNote = latestStateRef.current.activeNote;
+      if (!curNote) return;
+      const now = Date.now();
+      await db.blocks.add({
+        id: uid('blk'),
+        noteId: curNote.id,
+        type: 'graph-card',
+        x: Math.min(540, Math.max(36, Math.round(x))),
+        y: Math.max(24, Math.round(y)),
+        width: 344,
+        height: 290,
+        content: latex,
+        graphLatex: latex,
+        createdAt: now,
+        updatedAt: now,
+      });
+      showToast('2D Function Graph plotted');
+    },
+    [showToast]
+  );
+
+  const handlePlotSelectionGraph = useCallback(
+    async (selectedIds: string[], bbox: [number, number, number, number]) => {
+      const {
+        activeNote: curNote,
+        strokes: curStrokes,
+        blocks: curBlocks,
+        assets: curAssets,
+        settings: curSettings,
+        mistakePatterns: curPatterns,
+      } = latestStateRef.current;
+      if (!curNote) return;
+
+      const chosen = curStrokes.filter((s) => selectedIds.includes(s.id));
+      const snapshot = await buildClusteredSnapshot(chosen, curBlocks, curAssets);
+
+      let formulaToPlot = '2(x - 3) = 10';
+      if (snapshot) {
+        try {
+          const analysis = await analyzeHandwrittenSteps(
+            snapshot,
+            curSettings,
+            curPatterns
+          );
+          if (analysis.transcribedSteps.length > 0) {
+            formulaToPlot = analysis.transcribedSteps[0].latex;
+          }
+        } catch {
+          if (curNote.searchIndexText) {
+            formulaToPlot =
+              curNote.searchIndexText.split(/->|\|/)[0]?.trim() || formulaToPlot;
+          }
+        }
+      }
+
+      await handleSpawnGraphFromLatex(
+        formulaToPlot,
+        Math.min(540, Math.round(bbox[2] + 24)),
+        Math.max(24, Math.round(bbox[1]))
+      );
+    },
+    [handleSpawnGraphFromLatex]
+  );
+
+  const handleCheckPracticeCard = useCallback(
+    async (block: CanvasBlock) => {
+      if (!block.practiceMeta) return;
+      const curStrokes = latestStateRef.current.strokes;
+      const belowStrokes = curStrokes.filter(
+        (s) =>
+          s.tool !== 'highlighter' &&
+          s.bbox[3] >= block.y + 80 &&
+          s.bbox[1] <= block.y + 620
+      );
+
+      if (belowStrokes.length === 0) {
+        showToast('Write your solution steps directly below the Practice card first');
+        return;
+      }
+
+      const allClean = await runMentorCheck(
+        belowStrokes.map((s) => s.id),
+        false
+      );
+      if (allClean) {
+        await db.blocks.update(block.id, {
+          practiceMeta: {
+            ...block.practiceMeta,
+            solvedStatus: 'correct',
+          },
+        });
+        await incrementPatternResolved(block.practiceMeta.categorySlug);
+        showToast(`Solved · ${block.practiceMeta.categoryTitle} mastered!`);
+      } else {
+        await db.blocks.update(block.id, {
+          practiceMeta: {
+            ...block.practiceMeta,
+            solvedStatus: 'needs-review',
+          },
+        });
+      }
+    },
+    [runMentorCheck, showToast]
+  );
+
+  // Smart Pen-Pause Watcher when Live Mentor is ON
   useEffect(() => {
     if (!activeNote?.liveMentorEnabled || userEditTick === 0) {
       if (pauseTimerRef.current) window.clearTimeout(pauseTimerRef.current);
@@ -293,18 +545,37 @@ export const App: React.FC = () => {
     }
 
     if (pauseTimerRef.current) window.clearTimeout(pauseTimerRef.current);
+    const elapsedSinceLastCheck = Date.now() - lastMentorCheckAtRef.current;
+    const freeTierPacedDelay = Math.max(4500, 12500 - elapsedSinceLastCheck);
+
     pauseTimerRef.current = window.setTimeout(() => {
       if (!isPenDownRef.current) {
         runMentorCheck(undefined, true);
       }
-    }, 3500);
+    }, freeTierPacedDelay);
 
     return () => {
       if (pauseTimerRef.current) window.clearTimeout(pauseTimerRef.current);
     };
   }, [activeNote?.liveMentorEnabled, runMentorCheck, userEditTick]);
 
-  // Undo / Redo Handlers + Keyboard Shortcuts
+  const applyStrokeTranslation = async (
+    strokeIds: string[],
+    dx: number,
+    dy: number
+  ) => {
+    await db.transaction('rw', db.strokes, async () => {
+      const items = await db.strokes.bulkGet(strokeIds);
+      for (const s of items) {
+        if (!s) continue;
+        await db.strokes.update(s.id, {
+          points: s.points.map(([px, py, pr]) => [px + dx, py + dy, pr]),
+          bbox: [s.bbox[0] + dx, s.bbox[1] + dy, s.bbox[2] + dx, s.bbox[3] + dy],
+        });
+      }
+    });
+  };
+
   const handleUndo = useCallback(async () => {
     const last = undoStack[undoStack.length - 1];
     if (!last) return;
@@ -315,6 +586,13 @@ export const App: React.FC = () => {
       await db.strokes.delete(last.stroke.id);
     } else if (last.type === 'delete-strokes') {
       await db.strokes.bulkPut(last.strokes);
+    } else if (last.type === 'move-strokes') {
+      await applyStrokeTranslation(last.strokeIds, -last.dx, -last.dy);
+    } else if (last.type === 'replace-strokes') {
+      await db.transaction('rw', db.strokes, async () => {
+        await db.strokes.bulkDelete(last.after.map((s) => s.id));
+        await db.strokes.bulkPut(last.before);
+      });
     }
   }, [undoStack]);
 
@@ -328,11 +606,33 @@ export const App: React.FC = () => {
       await db.strokes.put(last.stroke);
     } else if (last.type === 'delete-strokes') {
       await db.strokes.bulkDelete(last.strokes.map((s) => s.id));
+    } else if (last.type === 'move-strokes') {
+      await applyStrokeTranslation(last.strokeIds, last.dx, last.dy);
+    } else if (last.type === 'replace-strokes') {
+      await db.transaction('rw', db.strokes, async () => {
+        await db.strokes.bulkDelete(last.before.map((s) => s.id));
+        await db.strokes.bulkPut(last.after);
+      });
     }
   }, [redoStack]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Ctrl+K / Cmd+K Command Palette works everywhere
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+        return;
+      }
+
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target as HTMLElement | null)?.isContentEditable
+      ) {
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         if (e.shiftKey) {
           e.preventDefault();
@@ -341,16 +641,37 @@ export const App: React.FC = () => {
           e.preventDefault();
           handleUndo();
         }
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         handleRedo();
+        return;
+      }
+
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !settingsOpen &&
+        !mistakeMemoryOpen &&
+        !commandPaletteOpen
+      ) {
+        const key = e.key.toLowerCase();
+        if (key === 'p') setActiveTool('pen');
+        else if (key === 'h') setActiveTool('highlighter');
+        else if (key === 'e') setActiveTool('eraser');
+        else if (key === 'l') setActiveTool('lasso');
+        else if (key === 's') setActiveTool('shape');
+        else if (key === 'r') setActiveTool('laser');
+        else if (key === 't') setActiveTool('text');
+        else if (key === 'v') setActiveTool('pan');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleRedo, handleUndo]);
+  }, [commandPaletteOpen, handleRedo, handleUndo, mistakeMemoryOpen, settingsOpen]);
 
-  // Support Ctrl+V Screenshot / Image Paste directly onto active note
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
       if (!activeNote || !e.clipboardData) return;
@@ -360,7 +681,7 @@ export const App: React.FC = () => {
         const file = imgItem.getAsFile();
         if (file) {
           await importImageToNote(file, activeNote, 180);
-          showToast('Screenshot pasted onto page — write directly over it!');
+          showToast('Image pasted');
         }
       }
     };
@@ -371,7 +692,7 @@ export const App: React.FC = () => {
   const handleDropPracticeProblem = useCallback(
     async (pattern: MistakePattern, customY?: number) => {
       if (!activeNote) return;
-      showToast(`Generating practice problem for ${pattern.title}...`);
+      showToast(`Generating practice · ${pattern.title}`);
       const meta = await generateSimilarPracticeProblem(pattern, settings);
       const maxStrokeY = strokes.reduce((m, s) => Math.max(m, s.bbox[3]), 220);
       const insertY = customY ?? maxStrokeY + 60;
@@ -417,11 +738,7 @@ export const App: React.FC = () => {
   );
 
   if (!activeNote) {
-    return (
-      <div className="flex h-screen w-screen items-center justify-center bg-[#0b0d13] text-sm text-slate-400">
-        Opening Notepad-AI...
-      </div>
-    );
+    return <div className="h-screen w-screen bg-[#06080d]" />;
   }
 
   const isDarkUi = PAPER_THEMES[activeNote.paperTheme].isDark;
@@ -444,8 +761,10 @@ export const App: React.FC = () => {
       <main className="relative flex min-w-0 flex-1 flex-col">
         <FloatingToolbar
           note={activeNote}
+          folders={folders}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           activeTool={activeTool}
           onChangeTool={setActiveTool}
           activeShapeKind={activeShapeKind}
@@ -457,6 +776,10 @@ export const App: React.FC = () => {
           penOnlyMode={settings.penOnlyMode}
           onTogglePenOnly={() =>
             db.settings.update('singleton', { penOnlyMode: !settings.penOnlyMode })
+          }
+          precisionEraser={Boolean(settings.precisionEraser)}
+          onTogglePrecisionEraser={(precision) =>
+            db.settings.update('singleton', { precisionEraser: precision })
           }
           canUndo={undoStack.length > 0}
           canRedo={redoStack.length > 0}
@@ -486,17 +809,17 @@ export const App: React.FC = () => {
           }}
           onImportImage={async (file) => {
             await importImageToNote(file, activeNote);
-            showToast('Image added — write directly over it with your stylus!');
+            showToast('Image inserted');
           }}
           onImportPdf={async (file) => {
-            showToast('Rendering PDF pages onto notebook...');
+            showToast('Importing PDF...');
             const count = await importPdfToNote(file, activeNote);
-            showToast(`Imported ${count} PDF page(s) — ready for S Pen annotation!`);
+            showToast(`Imported ${count} page${count === 1 ? '' : 's'}`);
           }}
           onExportPdf={async () => {
-            showToast('Exporting clean PDF...');
+            showToast('Exporting PDF...');
             await exportNoteToPdf(activeNote, strokes, blocks);
-            showToast('PDF downloaded!');
+            showToast('PDF exported');
           }}
           onCheckWorkNow={() => runMentorCheck()}
           isCheckingMentor={isCheckingMentor}
@@ -514,9 +837,10 @@ export const App: React.FC = () => {
           strokeWidth={strokeWidth}
           penOnlyMode={settings.penOnlyMode}
           holdToShapeEnabled={settings.holdToShapeEnabled}
+          precisionEraser={Boolean(settings.precisionEraser)}
           onAutoEnablePenOnly={() => {
             db.settings.update('singleton', { penOnlyMode: true });
-            showToast('S Pen detected — Palm Rejection (Pen-Only Mode) enabled!');
+            showToast('S Pen palm rejection active');
           }}
           zoom={zoom}
           onChangeZoom={setZoom}
@@ -533,17 +857,38 @@ export const App: React.FC = () => {
             setRedoStack([]);
             setUserEditTick((t) => t + 1);
           }}
+          onStrokesMoved={(strokeIds, dx, dy) => {
+            setUndoStack((prev) => [
+              ...prev.slice(-49),
+              { type: 'move-strokes', strokeIds, dx, dy },
+            ]);
+            setRedoStack([]);
+            setUserEditTick((t) => t + 1);
+          }}
+          onStrokesReplaced={(before, after) => {
+            setUndoStack((prev) => [
+              ...prev.slice(-49),
+              { type: 'replace-strokes', before, after },
+            ]);
+            setRedoStack([]);
+            setUserEditTick((t) => t + 1);
+          }}
           onPointerActivityChange={(down) => {
             isPenDownRef.current = down;
           }}
           onCheckSelectionWithMentor={(selectedIds) => runMentorCheck(selectedIds, false)}
+          onSolveSelectionWithCAS={handleSolveSelectionWithCAS}
+          onConvertSelectionToLatex={handleConvertSelectionToLatex}
+          onPlotSelectionGraph={handlePlotSelectionGraph}
+          onCheckPracticeCard={handleCheckPracticeCard}
+          onSpawnGraphFromLatex={handleSpawnGraphFromLatex}
           onPracticeSimilar={handlePracticeBySlug}
         />
 
-        {/* Subtle Non-Intrusive Toast Pill */}
+        {/* Single-Line Fixed-Footprint Toast Pill */}
         {toastMsg && (
-          <div className="pointer-events-none fixed top-16 left-1/2 z-50 -translate-x-1/2">
-            <div className="rounded-full border border-indigo-500/35 bg-[#111726]/95 px-4 py-1.5 text-xs font-medium text-slate-100 shadow-xl backdrop-blur-md">
+          <div className="pointer-events-none fixed top-14 left-1/2 z-50 -translate-x-1/2">
+            <div className="mp-animate-in mp-surface-dark max-w-md truncate whitespace-nowrap rounded-full border border-white/12 px-4 py-1.5 text-xs font-medium text-slate-100 backdrop-blur-xl">
               {toastMsg}
             </div>
           </div>
@@ -563,6 +908,44 @@ export const App: React.FC = () => {
         patterns={mistakePatterns}
         onDropPracticeProblem={(pat) => handleDropPracticeProblem(pat)}
         isDarkUi={isDarkUi}
+      />
+
+      <CommandPaletteModal
+        isOpen={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        notes={notes}
+        activeNote={activeNote}
+        isDarkUi={isDarkUi}
+        onSelectNote={(id) => setActiveNoteId(id)}
+        onNewNote={async () => {
+          const created = await createQuickNote(activeNote.folderId);
+          setActiveNoteId(created.id);
+        }}
+        onCheckWorkNow={() => runMentorCheck()}
+        onSpawnMathCard={async () => {
+          const now = Date.now();
+          await db.blocks.add({
+            id: uid('blk'),
+            noteId: activeNote.id,
+            type: 'math-card',
+            x: 120,
+            y: 220,
+            width: 340,
+            height: 110,
+            content: '2(x - 3) = 10',
+            createdAt: now,
+            updatedAt: now,
+          });
+        }}
+        onSpawnGraphCard={() => handleSpawnGraphFromLatex('x^2 - 4', 480, 220)}
+        onChangeTemplate={(tpl) => updateNote(activeNote.id, { paperTemplate: tpl })}
+        onChangeTheme={(th) => updateNote(activeNote.id, { paperTheme: th })}
+        onTogglePenOnly={() =>
+          db.settings.update('singleton', { penOnlyMode: !settings.penOnlyMode })
+        }
+        onExportPdf={() => exportNoteToPdf(activeNote, strokes, blocks)}
+        onOpenInsights={() => setMistakeMemoryOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
     </div>
   );

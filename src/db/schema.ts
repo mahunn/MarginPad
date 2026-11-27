@@ -1,11 +1,25 @@
 import Dexie, { type EntityTable } from 'dexie';
 
 export type LayoutMode = 'vertical' | 'infinite';
-export type PaperTemplate = 'blank' | 'ruled' | 'grid' | 'dotted';
+export type PaperTemplate =
+  | 'blank'
+  | 'ruled'
+  | 'grid'
+  | 'dotted'
+  | 'cornell'
+  | 'isometric';
 export type PaperTheme = 'light' | 'warm' | 'oled-dark';
 export type MentorMode = 'hint' | 'ghost';
-export type ToolType = 'pen' | 'highlighter' | 'eraser' | 'lasso' | 'shape' | 'text' | 'pan';
-export type ShapeKind = 'line' | 'rect' | 'ellipse' | 'arrow';
+export type ToolType =
+  | 'pen'
+  | 'highlighter'
+  | 'eraser'
+  | 'lasso'
+  | 'shape'
+  | 'text'
+  | 'laser'
+  | 'pan';
+export type ShapeKind = 'line' | 'rect' | 'ellipse' | 'arrow' | 'triangle';
 export type SemanticInkColor = 'ink' | 'blue' | 'coral' | 'emerald' | 'amber' | 'violet';
 export type SubjectDomain = 'math' | 'physics' | 'logic';
 
@@ -63,12 +77,20 @@ export interface PracticeMeta {
   hint: string;
   answerLatex: string;
   revealedAnswer?: boolean;
+  solvedStatus?: 'correct' | 'needs-review';
 }
 
 export interface CanvasBlock {
   id: string;
   noteId: string;
-  type: 'text' | 'checklist' | 'image' | 'pdf-page' | 'practice-card';
+  type:
+    | 'text'
+    | 'checklist'
+    | 'image'
+    | 'pdf-page'
+    | 'practice-card'
+    | 'math-card'
+    | 'graph-card';
   x: number;
   y: number;
   width: number;
@@ -77,6 +99,7 @@ export interface CanvasBlock {
   checklistItems?: ChecklistItem[];
   assetId?: string;
   practiceMeta?: PracticeMeta;
+  graphLatex?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -135,10 +158,14 @@ export interface MistakePattern {
 export interface AppSettings {
   id: string; // 'singleton'
   geminiApiKey: string;
-  preferredModel: 'gemini-4-hydrogen' | 'gemini-4-neon';
+  preferredModel: 'gemini-4-hydrogen';
   useServerProxy: boolean;
+  ollamaEnabled?: boolean;
+  ollamaUrl?: string;
+  ollamaModel?: string;
   penOnlyMode: boolean;
   holdToShapeEnabled: boolean;
+  precisionEraser?: boolean;
   defaultPaperTheme: PaperTheme;
   defaultPaperTemplate: PaperTemplate;
   defaultMentorMode: MentorMode;

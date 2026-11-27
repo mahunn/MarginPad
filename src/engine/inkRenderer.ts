@@ -10,8 +10,23 @@ import type {
 import { PAPER_THEMES, resolveInkColor } from '../theme/paperThemes';
 
 export const NOTEBOOK_PAGE_WIDTH = 920;
+export const PDF_SLICE_HEIGHT = 1260;
 
-export function computePointsBBox(points: [number, number, number][], pad = 4): [number, number, number, number] {
+export interface LaserTrail {
+  id: string;
+  points: [number, number][];
+  lastUpdatedAt: number;
+}
+
+const strokePathCache = new WeakMap<
+  object,
+  { len: number; width: number; tool: string; path: Path2D }
+>();
+
+export function computePointsBBox(
+  points: [number, number, number][],
+  pad = 4
+): [number, number, number, number] {
   if (points.length === 0) return [0, 0, 0, 0];
   let minX = Infinity;
   let minY = Infinity;
@@ -65,15 +80,13 @@ export function drawPaperBackground(
   const { minX, minY, maxX, maxY } = opts.viewBounds;
 
   if (opts.layoutMode === 'vertical') {
-    // Workspace backdrop outside page
     ctx.fillStyle = palette.workspaceBg;
     ctx.fillRect(minX, minY, maxX - minX, maxY - minY);
 
-    // Page sheet
     ctx.save();
-    ctx.shadowColor = palette.isDark ? 'rgba(0,0,0,0.65)' : 'rgba(15,23,42,0.09)';
-    ctx.shadowBlur = 24;
-    ctx.shadowOffsetY = 6;
+    ctx.shadowColor = palette.isDark ? 'rgba(0,0,0,0.72)' : 'rgba(15,23,42,0.09)';
+    ctx.shadowBlur = 28;
+    ctx.shadowOffsetY = 8;
     ctx.fillStyle = palette.canvasBg;
     ctx.fillRect(0, 0, NOTEBOOK_PAGE_WIDTH, opts.pageHeight);
     ctx.restore();
@@ -85,8 +98,36 @@ export function drawPaperBackground(
       bottom: Math.min(opts.pageHeight, maxY),
       isPaged: true,
     });
+
+    if (!opts.forceWhiteExport) {
+      ctx.save();
+      ctx.strokeStyle = palette.isDark
+        ? 'rgba(99, 102, 241, 0.22)'
+        : 'rgba(99, 102, 241, 0.28)';
+      ctx.fillStyle = palette.isDark
+        ? 'rgba(148, 163, 184, 0.38)'
+        : 'rgba(100, 116, 139, 0.55)';
+      ctx.font = '500 10px "Plus Jakarta Sans", system-ui, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.setLineDash([6, 6]);
+      ctx.lineWidth = 1;
+
+      for (
+        let breakY = PDF_SLICE_HEIGHT, pageIdx = 1;
+        breakY < opts.pageHeight;
+        breakY += PDF_SLICE_HEIGHT, pageIdx++
+      ) {
+        if (breakY < minY - 40 || breakY > maxY + 40) continue;
+        ctx.beginPath();
+        ctx.moveTo(0, breakY);
+        ctx.lineTo(NOTEBOOK_PAGE_WIDTH, breakY);
+        ctx.stroke();
+
+        ctx.fillText(`Page ${pageIdx} · PDF Break`, NOTEBOOK_PAGE_WIDTH - 12, breakY - 6);
+      }
+      ctx.restore();
+    }
   } else {
-    // Infinite canvas background
     ctx.fillStyle = palette.canvasBg;
     ctx.fillRect(minX, minY, maxX - minX, maxY - minY);
     drawTemplatePattern(ctx, palette.gridLine, palette.ruledMargin, opts.template, {
@@ -108,7 +149,7 @@ function drawTemplatePattern(
 ): void {
   if (template === 'blank') return;
 
-  const step = template === 'ruled' ? 36 : 32;
+  const step = template === 'ruled' || template === 'cornell' ? 36 : 32;
   const startX = Math.floor(rect.left / step) * step;
   const startY = Math.floor(rect.top / step) * step;
 
@@ -130,7 +171,8 @@ function drawTemplatePattern(
     ctx.stroke();
   } else if (template === 'ruled') {
     ctx.beginPath();
-    for (let y = Math.max(step * 2, startY); y <= rect.bottom; y += step) {
+    const firstRuledY = rect.isPaged ? Math.max(step * 2, startY) : startY;
+    for (let y = firstRuledY; y <= rect.bottom; y += step) {
       ctx.moveTo(rect.left, y);
       ctx.lineTo(rect.right, y);
     }
@@ -142,6 +184,46 @@ function drawTemplatePattern(
       ctx.moveTo(72, rect.top);
       ctx.lineTo(72, rect.bottom);
       ctx.stroke();
+    }
+  } else if (template === 'cornell') {
+    // Academic Cornell Study Template: Header rule + 210px Cue column + Main Notes grid
+    const cueX = rect.isPaged ? 210 : 180;
+    ctx.beginPath();
+    for (let y = Math.max(step * 3, startY); y <= rect.bottom; y += step) {
+      ctx.moveTo(cueX, y);
+      ctx.lineTo(rect.right, y);
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = marginColor;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    if (rect.top <= 96) {
+      ctx.moveTo(rect.left, 96);
+      ctx.lineTo(rect.right, 96);
+    }
+    ctx.moveTo(cueX, Math.max(96, rect.top));
+    ctx.lineTo(cueX, rect.bottom);
+    ctx.stroke();
+  } else if (template === 'isometric') {
+    // Isometric 30°/60° Engineering & 3D Vector Dot Lattice
+    const rowH = 28;
+    const colW = Math.round(rowH * 1.1547); // 2 / sqrt(3)
+    const firstRow = Math.floor(rect.top / rowH);
+    const lastRow = Math.ceil(rect.bottom / rowH);
+    const firstCol = Math.floor(rect.left / colW);
+    const lastCol = Math.ceil(rect.right / colW);
+
+    for (let r = firstRow; r <= lastRow; r++) {
+      const y = r * rowH;
+      const xOffset = (Math.abs(r) % 2) * (colW / 2);
+      for (let c = firstCol; c <= lastCol; c++) {
+        const x = c * colW + xOffset;
+        if (x < rect.left || x > rect.right) continue;
+        ctx.beginPath();
+        ctx.arc(x, y, 1.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   } else if (template === 'dotted') {
     for (let x = startX; x <= rect.right; x += step) {
@@ -166,12 +248,30 @@ export function drawSingleStroke(
     forceLightForExport?: boolean;
     dimmed?: boolean;
     selected?: boolean;
+    offsetX?: number;
+    offsetY?: number;
+    scaleTransform?: {
+      originX: number;
+      originY: number;
+      scaleX: number;
+      scaleY: number;
+    };
   }
 ): void {
   if (stroke.points.length === 0) return;
   const color = resolveInkColor(stroke.semanticColor, theme, opts?.forceLightForExport);
 
   ctx.save();
+  if (opts?.offsetX || opts?.offsetY) {
+    ctx.translate(opts.offsetX ?? 0, opts.offsetY ?? 0);
+  }
+  if (opts?.scaleTransform) {
+    const { originX, originY, scaleX, scaleY } = opts.scaleTransform;
+    ctx.translate(originX, originY);
+    ctx.scale(scaleX, scaleY);
+    ctx.translate(-originX, -originY);
+  }
+
   let alpha = stroke.tool === 'highlighter' ? 0.34 : stroke.opacity;
   if (opts?.dimmed) alpha *= 0.48;
   ctx.globalAlpha = alpha;
@@ -179,25 +279,60 @@ export function drawSingleStroke(
   if (stroke.tool === 'shape' && stroke.shapeKind) {
     drawGeometricShape(ctx, stroke.shapeKind, stroke.points, color, stroke.width);
   } else {
-    const outlinePoints = getStroke(stroke.points, {
-      size: stroke.tool === 'highlighter' ? stroke.width * 3.4 : stroke.width,
-      thinning: stroke.tool === 'highlighter' ? 0.05 : 0.42,
-      smoothing: 0.58,
-      streamline: 0.52,
-      simulatePressure: stroke.points.every((p) => p[2] === 0.5),
-    });
+    const p0 = stroke.points[0];
+    const pLast = stroke.points[stroke.points.length - 1];
+    const isTinyDot =
+      stroke.points.length <= 4 &&
+      Math.hypot(pLast[0] - p0[0], pLast[1] - p0[1]) < 1.8 &&
+      stroke.points.every((p) => Math.hypot(p[0] - p0[0], p[1] - p0[1]) < 2.0);
 
-    const pathData = getSvgPathFromStroke(outlinePoints);
-    if (pathData) {
-      const path2d = new Path2D(pathData);
+    if (isTinyDot) {
+      const pr = p0[2] || 0.55;
+      const r =
+        stroke.tool === 'highlighter'
+          ? stroke.width * 1.6
+          : Math.max(1.2, stroke.width * (0.42 + pr * 0.32));
       ctx.fillStyle = color;
-      ctx.fill(path2d);
+      ctx.beginPath();
+      ctx.arc(p0[0], p0[1], r, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      let cached = strokePathCache.get(stroke);
+      if (
+        !cached ||
+        cached.len !== stroke.points.length ||
+        cached.width !== stroke.width ||
+        cached.tool !== stroke.tool
+      ) {
+        const outlinePoints = getStroke(stroke.points, {
+          size: stroke.tool === 'highlighter' ? stroke.width * 3.4 : stroke.width,
+          thinning: stroke.tool === 'highlighter' ? 0.05 : 0.42,
+          smoothing: 0.58,
+          streamline: 0.52,
+          simulatePressure: stroke.points.every((p) => p[2] === 0.5),
+        });
+        const pathData = getSvgPathFromStroke(outlinePoints);
+        if (pathData) {
+          cached = {
+            len: stroke.points.length,
+            width: stroke.width,
+            tool: stroke.tool,
+            path: new Path2D(pathData),
+          };
+          strokePathCache.set(stroke, cached);
+        }
+      }
+
+      if (cached) {
+        ctx.fillStyle = color;
+        ctx.fill(cached.path);
+      }
     }
   }
 
   if (opts?.selected) {
     const [minX, minY, maxX, maxY] = computePointsBBox(stroke.points, 5);
-    ctx.globalAlpha = 0.75;
+    ctx.globalAlpha = 0.78;
     ctx.strokeStyle = '#6366f1';
     ctx.lineWidth = 1.25;
     ctx.setLineDash([4, 4]);
@@ -205,6 +340,53 @@ export function drawSingleStroke(
   }
 
   ctx.restore();
+}
+
+/**
+ * Renders ephemeral glowing presentation Laser Pointer trails that dissolve smoothly.
+ */
+export function drawLaserTrails(
+  ctx: CanvasRenderingContext2D,
+  trails: LaserTrail[],
+  now: number
+): void {
+  for (const trail of trails) {
+    if (trail.points.length === 0) continue;
+    const ageMs = Math.max(0, now - trail.lastUpdatedAt);
+    const fade = Math.max(0, 1 - ageMs / 1050);
+    if (fade <= 0.01) continue;
+
+    ctx.save();
+    ctx.globalAlpha = fade;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Outer neon laser aura
+    ctx.strokeStyle = '#f43f5e';
+    ctx.shadowColor = '#f43f5e';
+    ctx.shadowBlur = 16;
+    ctx.lineWidth = 6.5;
+    ctx.beginPath();
+    ctx.moveTo(trail.points[0][0], trail.points[0][1]);
+    for (let i = 1; i < trail.points.length; i++) {
+      ctx.lineTo(trail.points[i][0], trail.points[i][1]);
+    }
+    ctx.stroke();
+
+    // Inner white-hot laser core
+    ctx.strokeStyle = '#fff1f2';
+    ctx.shadowBlur = 4;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    // Bright laser tip dot
+    const tip = trail.points[trail.points.length - 1];
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(tip[0], tip[1], 3.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
 }
 
 function drawGeometricShape(
@@ -245,6 +427,21 @@ function drawGeometricShape(
       );
       ctx.stroke();
     }
+  } else if (kind === 'triangle') {
+    ctx.beginPath();
+    if (points.length === 3) {
+      ctx.moveTo(points[0][0], points[0][1]);
+      ctx.lineTo(points[1][0], points[1][1]);
+      ctx.lineTo(points[2][0], points[2][1]);
+      ctx.closePath();
+    } else {
+      const apexX = (minX + maxX) / 2;
+      ctx.moveTo(apexX, minY);
+      ctx.lineTo(maxX, maxY);
+      ctx.lineTo(minX, maxY);
+      ctx.closePath();
+    }
+    ctx.stroke();
   } else if (kind === 'rect') {
     const w = Math.max(8, maxX - minX);
     const h = Math.max(8, maxY - minY);
@@ -262,10 +459,6 @@ function drawGeometricShape(
   }
 }
 
-/**
- * Draws a crisp, subtle wavy underline under flawed stroke regions
- * so the user sees the exact spot of the error without cluttering their handwriting.
- */
 export function drawAnnotationUnderlines(
   ctx: CanvasRenderingContext2D,
   annotations: GhostAnnotation[]
@@ -277,7 +470,6 @@ export function drawAnnotationUnderlines(
     const isGhostShown = ann.revealState === 'ghost';
 
     ctx.save();
-    // Subtle soft glow backdrop behind flawed step
     ctx.fillStyle = isGhostShown
       ? 'rgba(244, 63, 94, 0.06)'
       : 'rgba(245, 158, 11, 0.08)';
@@ -285,7 +477,6 @@ export function drawAnnotationUnderlines(
     ctx.roundRect(minX - 4, minY - 3, maxX - minX + 8, maxY - minY + 8, 6);
     ctx.fill();
 
-    // Wavy underline
     ctx.strokeStyle = isGhostShown ? '#fb7185' : '#fbbf24';
     ctx.lineWidth = 2;
     ctx.lineCap = 'round';

@@ -4,6 +4,7 @@ import {
   Download,
   KeyRound,
   PenTool,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -14,6 +15,10 @@ import {
   exportWorkspaceBackupJSON,
   importWorkspaceBackupJSON,
 } from '../../db/repositories';
+import {
+  getActiveFreeModelName,
+  resetFreeTierModelCooldowns,
+} from '../../ai/geminiClient';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -29,7 +34,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isDarkUi,
 }) => {
   const [apiKeyInput, setApiKeyInput] = useState(settings.geminiApiKey);
+  const [ollamaUrlInput, setOllamaUrlInput] = useState(
+    settings.ollamaUrl || 'http://192.168.1.92:11434'
+  );
+  const [ollamaModelInput, setOllamaModelInput] = useState(
+    settings.ollamaModel || 'qwen2.5vl:3b'
+  );
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [, setRefreshTick] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   if (!isOpen) return null;
@@ -38,23 +50,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     await db.settings.update('singleton', patch);
   };
 
+  const notify = (msg: string) => {
+    setStatusMsg(msg);
+    setTimeout(() => setStatusMsg(null), 2600);
+  };
+
   const handleSaveKey = async () => {
     await updateSetting({ geminiApiKey: apiKeyInput.trim() });
-    setStatusMsg('Gemini API key saved locally on this device.');
-    setTimeout(() => setStatusMsg(null), 3000);
+    resetFreeTierModelCooldowns();
+    setRefreshTick((t) => t + 1);
+    notify('API key saved locally.');
+  };
+
+  const handleResetCooldowns = () => {
+    resetFreeTierModelCooldowns();
+    setRefreshTick((t) => t + 1);
+    notify('Model quota rotation reset.');
   };
 
   const handleExportBackup = async () => {
     const json = await exportWorkspaceBackupJSON();
+    const fileName = `marginpad-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    const androidBridge = (window as any).MarginPadAndroid;
+    if (androidBridge?.saveBase64File) {
+      const b64 = btoa(unescape(encodeURIComponent(json)));
+      androidBridge.saveBase64File(b64, fileName, 'application/json');
+      notify('Saved to Downloads.');
+      return;
+    }
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `notepad-ai-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = fileName;
     a.click();
     URL.revokeObjectURL(url);
-    setStatusMsg('Full notebook & Mistake Memory backup downloaded.');
-    setTimeout(() => setStatusMsg(null), 3000);
+    notify('Backup exported.');
   };
 
   const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -63,9 +94,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const text = await file.text();
       await importWorkspaceBackupJSON(text);
-      setStatusMsg('Backup restored! Your notes and Mistake Memory are merged.');
+      notify('Backup restored.');
     } catch (err: unknown) {
-      setStatusMsg(err instanceof Error ? err.message : 'Failed to import backup.');
+      notify(err instanceof Error ? err.message : 'Invalid backup file.');
     }
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
@@ -73,105 +104,163 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
       <div
-        className={`thin-scroll max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-2xl border p-5 shadow-2xl ${
+        className={`thin-scroll max-h-[86vh] w-full max-w-md overflow-y-auto rounded-2xl border p-4 shadow-2xl ${
           isDarkUi
-            ? 'border-slate-800 bg-[#111622] text-slate-100'
+            ? 'border-white/[0.09] bg-[#0e131f] text-slate-100'
             : 'border-slate-200 bg-white text-slate-900'
         }`}
       >
-        <div className="flex items-center justify-between border-b border-slate-500/20 pb-3">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-slate-500/15 pb-3">
           <div className="flex items-center gap-2">
-            <Sparkles className="h-5 w-5 text-indigo-400" />
-            <h2 className="text-base font-semibold">Settings, AI Key &amp; S Pen</h2>
+            <Sparkles className="h-4 w-4 text-indigo-400" />
+            <h2 className="text-sm font-semibold">Settings</h2>
           </div>
           <button
             onClick={onClose}
-            className="rounded-lg p-1.5 opacity-70 hover:bg-slate-500/15 hover:opacity-100"
+            className="flex h-7 w-7 items-center justify-center rounded-lg opacity-65 hover:bg-slate-500/15 hover:opacity-100"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="mt-4 space-y-5 text-xs">
-          {/* Gemini API & $0 Strategy */}
-          <section className="space-y-2.5">
-            <div className="flex items-center gap-2 font-semibold text-indigo-400">
-              <KeyRound className="h-4 w-4" />
-              <span>Gemini 4 Mentor Connection ($0 Setup)</span>
+        <div className="mt-4 space-y-4 text-xs">
+          {/* AI Key & Free-Tier Waterfall */}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 font-semibold text-indigo-400">
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>Google AI Studio Key</span>
+              </span>
+              <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                Free Tier Auto-Rotation
+              </span>
             </div>
-            <p className="leading-relaxed opacity-75">
-              Use the built-in Cloudflare `/api/mentor` serverless proxy, or paste your own key
-              from <strong>Google AI Studio</strong> (backed by your Google AI Pro $10/month
-              developer credit or free tier). When no key is present, local symbolic algebra check
-              still works offline!
-            </p>
 
-            <div className="flex gap-2">
+            <div className="flex gap-1.5">
               <input
                 type="password"
                 value={apiKeyInput}
                 onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="AIzaSy... (Stored only in local IndexedDB)"
-                className={`flex-1 rounded-xl border px-3 py-2 outline-none ${
+                placeholder="AIzaSy... (comma-separate multiple keys)"
+                className={`h-8 flex-1 rounded-lg border px-2.5 text-xs outline-none ${
                   isDarkUi
-                    ? 'border-slate-700 bg-slate-900/90 text-slate-100 focus:border-indigo-500'
+                    ? 'border-white/[0.08] bg-white/[0.03] text-slate-100 focus:border-indigo-500'
                     : 'border-slate-300 bg-slate-50 text-slate-900 focus:border-indigo-500'
                 }`}
               />
               <button
                 onClick={handleSaveKey}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 font-medium text-white hover:bg-indigo-500"
+                className="inline-flex h-8 items-center gap-1 rounded-lg bg-indigo-600 px-3 font-medium text-white transition hover:bg-indigo-500"
               >
                 <Check className="h-3.5 w-3.5" />
-                Save
+                <span>Save</span>
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 pt-1">
-              <button
-                onClick={() => updateSetting({ preferredModel: 'gemini-4-hydrogen' })}
-                className={`rounded-xl border p-2.5 text-left transition ${
-                  settings.preferredModel === 'gemini-4-hydrogen'
-                    ? 'border-indigo-500 bg-indigo-500/15'
-                    : 'border-slate-500/25 opacity-75 hover:opacity-100'
-                }`}
-              >
-                <div className="font-semibold">Gemini 4 Hydrogen</div>
-                <div className="mt-0.5 text-[11px] opacity-70">
-                  Recommended — ultra-fast &amp; lowest token cost
+            <div
+              className={`flex items-center justify-between rounded-xl border p-2.5 ${
+                isDarkUi
+                  ? 'border-white/[0.07] bg-white/[0.02]'
+                  : 'border-slate-200 bg-slate-50'
+              }`}
+            >
+              <div>
+                <div className="text-[11px] font-medium">
+                  Active Cloud Model:{' '}
+                  <code className="text-indigo-400">{getActiveFreeModelName()}</code>
                 </div>
+                <div className="mt-0.5 text-[10px] opacity-55">
+                  Auto-rotates keys &amp; 13 free models when daily limits are reached.
+                </div>
+              </div>
+              <button
+                onClick={handleResetCooldowns}
+                title="Reset model cooldowns"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-500/25 px-2 text-[11px] opacity-75 hover:bg-slate-500/15 hover:opacity-100"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset</span>
               </button>
+            </div>
 
-              <button
-                onClick={() => updateSetting({ preferredModel: 'gemini-4-neon' })}
-                className={`rounded-xl border p-2.5 text-left transition ${
-                  settings.preferredModel === 'gemini-4-neon'
-                    ? 'border-indigo-500 bg-indigo-500/15'
-                    : 'border-slate-500/25 opacity-75 hover:opacity-100'
-                }`}
-              >
-                <div className="font-semibold">Gemini 4 Neon</div>
-                <div className="mt-0.5 text-[11px] opacity-70">
-                  Deep STEM reasoning &amp; multi-step proofs
+            {/* Local PC Wi-Fi Ollama Section */}
+            <div
+              className={`space-y-2 rounded-xl border p-2.5 ${
+                isDarkUi
+                  ? 'border-white/[0.07] bg-white/[0.02]'
+                  : 'border-slate-200 bg-slate-50'
+              }`}
+            >
+              <label className="flex cursor-pointer items-center justify-between">
+                <div>
+                  <div className="text-[11px] font-semibold">
+                    Local PC Wi-Fi Ollama (Unlimited Free)
+                  </div>
+                  <div className="text-[10px] opacity-55">
+                    Use Dell Precision T2000 over home Wi-Fi
+                  </div>
                 </div>
-              </button>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.ollamaEnabled)}
+                  onChange={(e) =>
+                    updateSetting({
+                      ollamaEnabled: e.target.checked,
+                      ollamaUrl: ollamaUrlInput.trim(),
+                      ollamaModel: ollamaModelInput.trim(),
+                    })
+                  }
+                  className="h-4 w-4 accent-indigo-500"
+                />
+              </label>
+
+              {settings.ollamaEnabled && (
+                <div className="grid grid-cols-3 gap-1.5 pt-1">
+                  <input
+                    type="text"
+                    value={ollamaUrlInput}
+                    onChange={(e) => setOllamaUrlInput(e.target.value)}
+                    onBlur={() => updateSetting({ ollamaUrl: ollamaUrlInput.trim() })}
+                    placeholder="http://192.168.1.92:11434"
+                    className={`col-span-2 h-7 rounded-lg border px-2 text-[11px] outline-none ${
+                      isDarkUi
+                        ? 'border-white/[0.08] bg-white/[0.03] text-slate-100'
+                        : 'border-slate-300 bg-white text-slate-900'
+                    }`}
+                  />
+                  <input
+                    type="text"
+                    value={ollamaModelInput}
+                    onChange={(e) => setOllamaModelInput(e.target.value)}
+                    onBlur={() => updateSetting({ ollamaModel: ollamaModelInput.trim() })}
+                    placeholder="qwen2.5vl:3b"
+                    className={`h-7 rounded-lg border px-2 text-[11px] outline-none ${
+                      isDarkUi
+                        ? 'border-white/[0.08] bg-white/[0.03] text-slate-100'
+                        : 'border-slate-300 bg-white text-slate-900'
+                    }`}
+                  />
+                </div>
+              )}
             </div>
           </section>
 
-          {/* S Pen & Stylus Controls */}
-          <section className="space-y-2.5 border-t border-slate-500/20 pt-4">
-            <div className="flex items-center gap-2 font-semibold text-emerald-400">
-              <PenTool className="h-4 w-4" />
-              <span>Android Tablet &amp; S Pen Ergonomics</span>
+          {/* Stylus & Input */}
+          <section className="space-y-2 border-t border-slate-500/15 pt-3.5">
+            <div className="flex items-center gap-1.5 font-semibold text-emerald-400">
+              <PenTool className="h-3.5 w-3.5" />
+              <span>Stylus &amp; Input</span>
             </div>
 
-            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-500/20 p-3">
+            <label
+              className={`flex cursor-pointer items-center justify-between rounded-xl border p-2.5 ${
+                isDarkUi ? 'border-white/[0.07] bg-white/[0.02]' : 'border-slate-200'
+              }`}
+            >
               <div>
-                <div className="font-medium">S Pen Only Drawing (Strict Palm Rejection)</div>
-                <div className="text-[11px] opacity-70">
-                  Stylus writes; fingers pan &amp; pinch-zoom without accidental marks. Auto-activates
-                  on S Pen contact.
-                </div>
+                <div className="font-medium">S Pen Palm Rejection</div>
+                <div className="text-[11px] opacity-55">Stylus draws · Fingers pan &amp; zoom</div>
               </div>
               <input
                 type="checkbox"
@@ -181,12 +270,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             </label>
 
-            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-500/20 p-3">
+            <label
+              className={`flex cursor-pointer items-center justify-between rounded-xl border p-2.5 ${
+                isDarkUi ? 'border-white/[0.07] bg-white/[0.02]' : 'border-slate-200'
+              }`}
+            >
               <div>
-                <div className="font-medium">Hold Pen Still to Snap Clean Shapes</div>
-                <div className="text-[11px] opacity-70">
-                  Pause for 0.45s at the end of a rough line, arrow, box, or circle to neaten it.
-                </div>
+                <div className="font-medium">Hold to Snap Shapes</div>
+                <div className="text-[11px] opacity-55">Pause 0.45s at stroke end to neaten</div>
               </div>
               <input
                 type="checkbox"
@@ -197,27 +288,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </label>
           </section>
 
-          {/* Backup & Tablet <-> PC Transfer */}
-          <section className="space-y-2.5 border-t border-slate-500/20 pt-4">
-            <div className="flex items-center gap-2 font-semibold text-amber-400">
-              <ShieldCheck className="h-4 w-4" />
-              <span>Offline Backup &amp; Tablet ↔ PC Transfer</span>
+          {/* Data Backup */}
+          <section className="space-y-2 border-t border-slate-500/15 pt-3.5">
+            <div className="flex items-center gap-1.5 font-semibold text-amber-400">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>Local Backup</span>
             </div>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid grid-cols-2 gap-2">
               <button
                 onClick={handleExportBackup}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-500/30 px-3 py-2 font-medium hover:bg-slate-500/10"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-slate-500/25 font-medium transition hover:bg-slate-500/10"
               >
                 <Download className="h-3.5 w-3.5" />
-                Export Full Backup (.json)
+                <span>Export JSON</span>
               </button>
 
               <button
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-500/30 px-3 py-2 font-medium hover:bg-slate-500/10"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-slate-500/25 font-medium transition hover:bg-slate-500/10"
               >
                 <Upload className="h-3.5 w-3.5" />
-                Import Backup (.json)
+                <span>Import JSON</span>
               </button>
               <input
                 ref={fileInputRef}
@@ -230,7 +321,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </section>
 
           {statusMsg && (
-            <div className="rounded-xl bg-emerald-500/15 px-3 py-2 text-emerald-300 ring-1 ring-emerald-500/30">
+            <div className="rounded-lg bg-emerald-500/15 px-3 py-2 text-center font-medium text-emerald-300 ring-1 ring-emerald-500/30">
               {statusMsg}
             </div>
           )}
