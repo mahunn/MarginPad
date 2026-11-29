@@ -40,7 +40,7 @@ export const onRequestPost = async (context: {
       );
     }
 
-    const model = body.model || 'gemini-4-hydrogen';
+    const model = body.model || 'gemini-2.5-flash';
     const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
     const isGemma = model.startsWith('gemma-');
 

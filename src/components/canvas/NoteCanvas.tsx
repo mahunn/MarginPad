@@ -81,7 +81,7 @@ interface NoteCanvasProps {
   onPracticeSimilar: (categorySlug: string, anchorY: number) => void;
 }
 
-export const NoteCanvas: React.FC<NoteCanvasProps> = ({
+export const NoteCanvas: React.FC<NoteCanvasProps> = React.memo(({
   note,
   strokes,
   blocks,
@@ -112,8 +112,20 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const staticDirtyRef = useRef<boolean>(true);
+  const rafIdRef = useRef<number | null>(null);
+
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const hudTextRef = useRef<HTMLSpanElement>(null);
+  const selectionFrameRef = useRef<HTMLDivElement>(null);
+  const selectionPillRef = useRef<HTMLDivElement>(null);
 
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 24 });
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 24 });
+  const zoomRef = useRef<number>(zoom);
+  const wheelCommitTimerRef = useRef<number | null>(null);
+
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
     w: 1200,
     h: 800,
@@ -123,6 +135,15 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
   const activePointerTypeRef = useRef<string | null>(null);
 
   const activePointsRef = useRef<[number, number, number][]>([]);
+  const activeStrokeProxyRef = useRef<
+    Pick<Stroke, 'tool' | 'shapeKind' | 'semanticColor' | 'width' | 'opacity' | 'points'>
+  >({
+    tool: 'pen',
+    semanticColor: 'ink',
+    width: 3.4,
+    opacity: 1,
+    points: [],
+  });
   const snappedShapeRef = useRef<{
     kind: ShapeKind;
     points: [number, number, number][];
@@ -143,13 +164,14 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
   // Ephemeral Laser Pointer trails
   const laserTrailsRef = useRef<LaserTrail[]>([]);
   const activeLaserIdRef = useRef<string | null>(null);
+  const laserRafRef = useRef<number | null>(null);
 
   const eraseCursorRef = useRef<[number, number] | null>(null);
   const erasedIdsInGestureRef = useRef<Set<string>>(new Set());
   const erasedStrokesInGestureRef = useRef<Stroke[]>([]);
   const splitAddedInGestureRef = useRef<Stroke[]>([]);
 
-  const [lassoPoly, setLassoPoly] = useState<[number, number][]>([]);
+  const lassoPolyRef = useRef<[number, number][]>([]);
   const [selectedStrokeIds, setSelectedStrokeIds] = useState<string[]>([]);
   const dragSelectionRef = useRef<{
     startWorldX: number;
@@ -184,25 +206,303 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
   } | null>(null);
 
   const sPenBarrelLatchUntilRef = useRef<number>(0);
-  const [, forceRenderTick] = useState(0);
 
-  // Laser decay animation loop
+  const renderDataRef = useRef({
+    note,
+    strokes,
+    annotations,
+    activeTool,
+    activeShapeKind,
+    activeColor,
+    strokeWidth,
+    precisionEraser,
+    selectedStrokeIds,
+    viewportSize,
+  });
+  renderDataRef.current = {
+    note,
+    strokes,
+    annotations,
+    activeTool,
+    activeShapeKind,
+    activeColor,
+    strokeWidth,
+    precisionEraser,
+    selectedStrokeIds,
+    viewportSize,
+  };
+
+  const drawFrame = useCallback(() => {
+    rafIdRef.current = null;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const {
+      note: curNote,
+      strokes: curStrokes,
+      annotations: curAnnotations,
+      activeTool: curTool,
+      activeShapeKind: curShapeKind,
+      activeColor: curColor,
+      strokeWidth: curWidth,
+      precisionEraser: curPrecisionEraser,
+      selectedStrokeIds: curSelectedIds,
+      viewportSize: curViewport,
+    } = renderDataRef.current;
+
+    const curPan = panRef.current;
+    const curZoom = zoomRef.current;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    if (!staticCanvasRef.current) {
+      staticCanvasRef.current = document.createElement('canvas');
+    }
+    const staticCanvas = staticCanvasRef.current;
+    if (staticCanvas.width !== canvas.width || staticCanvas.height !== canvas.height) {
+      staticCanvas.width = canvas.width;
+      staticCanvas.height = canvas.height;
+      staticDirtyRef.current = true;
+    }
+
+    if (staticDirtyRef.current) {
+      const sCtx = staticCanvas.getContext('2d');
+      if (sCtx) {
+        sCtx.save();
+        sCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        sCtx.clearRect(0, 0, curViewport.w, curViewport.h);
+        sCtx.translate(curPan.x, curPan.y);
+        sCtx.scale(curZoom, curZoom);
+
+        const viewBounds = {
+          minX: -curPan.x / curZoom - 100,
+          minY: -curPan.y / curZoom - 100,
+          maxX: (curViewport.w - curPan.x) / curZoom + 100,
+          maxY: (curViewport.h - curPan.y) / curZoom + 100,
+        };
+
+        drawPaperBackground(sCtx, {
+          theme: curNote.paperTheme,
+          template: curNote.paperTemplate,
+          layoutMode: curNote.layoutMode,
+          pageHeight: curNote.pageHeight,
+          viewBounds,
+        });
+
+        const dimmedIds = new Set<string>();
+        for (const ann of curAnnotations) {
+          if (ann.status === 'active' && ann.revealState === 'ghost') {
+            for (const sid of ann.targetStrokeIds) dimmedIds.add(sid);
+          }
+        }
+        const selectedSet = new Set(curSelectedIds);
+        const liveDrag = dragSelectionRef.current;
+        const liveScale = scaleSelectionRef.current;
+
+        const drawCommittedList = (list: Stroke[]) => {
+          for (const s of list) {
+            if (erasedIdsInGestureRef.current.has(s.id)) continue;
+
+            const isSelected = selectedSet.has(s.id);
+            const ox = isSelected && liveDrag ? liveDrag.dx : 0;
+            const oy = isSelected && liveDrag ? liveDrag.dy : 0;
+            const scaleXf =
+              isSelected && liveScale
+                ? {
+                    originX: liveScale.originX,
+                    originY: liveScale.originY,
+                    scaleX: liveScale.scaleX,
+                    scaleY: liveScale.scaleY,
+                  }
+                : undefined;
+
+            if (
+              !scaleXf &&
+              (s.bbox[2] + ox < viewBounds.minX ||
+                s.bbox[0] + ox > viewBounds.maxX ||
+                s.bbox[3] + oy < viewBounds.minY ||
+                s.bbox[1] + oy > viewBounds.maxY)
+            ) {
+              continue;
+            }
+            drawSingleStroke(sCtx, s, curNote.paperTheme, {
+              dimmed: dimmedIds.has(s.id),
+              selected: isSelected,
+              offsetX: ox,
+              offsetY: oy,
+              scaleTransform: scaleXf,
+            });
+          }
+        };
+
+        drawCommittedList(curStrokes);
+        if (splitAddedInGestureRef.current.length > 0) {
+          drawCommittedList(splitAddedInGestureRef.current);
+        }
+
+        drawAnnotationUnderlines(sCtx, curAnnotations);
+        sCtx.restore();
+      }
+      staticDirtyRef.current = false;
+    }
+
+    // Fast GPU blit of static paper + committed ink cache
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(staticCanvas, 0, 0);
+
+    const hasEphemeral =
+      (drawingModeRef.current === 'ink' && activePointsRef.current.length > 0) ||
+      laserTrailsRef.current.length > 0 ||
+      lassoPolyRef.current.length > 1 ||
+      (drawingModeRef.current === 'eraser' && eraseCursorRef.current !== null);
+
+    if (hasEphemeral) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.translate(curPan.x, curPan.y);
+      ctx.scale(curZoom, curZoom);
+
+      // Active stroke in progress (reuses persistent proxy ref to preserve path cache identity)
+      if (drawingModeRef.current === 'ink' && activePointsRef.current.length > 0) {
+        const proxy = activeStrokeProxyRef.current;
+        if (snappedShapeRef.current) {
+          proxy.tool = 'shape';
+          proxy.shapeKind = snappedShapeRef.current.kind;
+          proxy.semanticColor = curColor;
+          proxy.width = curWidth;
+          proxy.opacity = 1;
+          proxy.points = snappedShapeRef.current.points;
+        } else {
+          proxy.tool =
+            curTool === 'highlighter'
+              ? 'highlighter'
+              : curTool === 'shape'
+                ? 'shape'
+                : 'pen';
+          proxy.shapeKind = curTool === 'shape' ? curShapeKind : undefined;
+          proxy.semanticColor = curColor;
+          proxy.width = curWidth;
+          proxy.opacity = 1;
+          proxy.points = activePointsRef.current;
+        }
+        drawSingleStroke(ctx, proxy, curNote.paperTheme);
+      }
+
+      if (laserTrailsRef.current.length > 0) {
+        drawLaserTrails(ctx, laserTrailsRef.current, Date.now());
+      }
+
+      if (lassoPolyRef.current.length > 1) {
+        const poly = lassoPolyRef.current;
+        ctx.save();
+        ctx.strokeStyle = '#818cf8';
+        ctx.fillStyle = 'rgba(99, 102, 241, 0.08)';
+        ctx.lineWidth = 1.6 / curZoom;
+        ctx.setLineDash([6 / curZoom, 5 / curZoom]);
+        ctx.beginPath();
+        ctx.moveTo(poly[0][0], poly[0][1]);
+        for (let i = 1; i < poly.length; i++) {
+          ctx.lineTo(poly[i][0], poly[i][1]);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (drawingModeRef.current === 'eraser' && eraseCursorRef.current) {
+        const [ex, ey] = eraseCursorRef.current;
+        const r = (curPrecisionEraser ? 8 : 14) / curZoom;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(ex, ey, r, 0, Math.PI * 2);
+        ctx.fillStyle = curPrecisionEraser
+          ? 'rgba(99, 102, 241, 0.16)'
+          : 'rgba(244, 63, 94, 0.14)';
+        ctx.strokeStyle = curPrecisionEraser
+          ? 'rgba(129, 140, 248, 0.9)'
+          : 'rgba(251, 113, 133, 0.85)';
+        ctx.lineWidth = 1.5 / curZoom;
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }, []);
+
+  const scheduleDraw = useCallback(() => {
+    if (rafIdRef.current === null) {
+      rafIdRef.current = requestAnimationFrame(drawFrame);
+    }
+  }, [drawFrame]);
+
   useEffect(() => {
-    if (laserTrailsRef.current.length === 0) return;
-    let rafId = 0;
+    staticDirtyRef.current = true;
+    scheduleDraw();
+    return () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      if (laserRafRef.current !== null) {
+        cancelAnimationFrame(laserRafRef.current);
+        laserRafRef.current = null;
+      }
+      if (wheelCommitTimerRef.current !== null) {
+        window.clearTimeout(wheelCommitTimerRef.current);
+        wheelCommitTimerRef.current = null;
+      }
+    };
+  }, [scheduleDraw]);
+
+  const startLaserLoop = useCallback(() => {
+    if (laserRafRef.current !== null) return;
     const tick = () => {
       const now = Date.now();
       laserTrailsRef.current = laserTrailsRef.current.filter(
         (t) => now - t.lastUpdatedAt < 1050
       );
-      forceRenderTick((n) => n + 1);
+      scheduleDraw();
       if (laserTrailsRef.current.length > 0) {
-        rafId = requestAnimationFrame(tick);
+        laserRafRef.current = requestAnimationFrame(tick);
+      } else {
+        laserRafRef.current = null;
       }
     };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  });
+    laserRafRef.current = requestAnimationFrame(tick);
+  }, [scheduleDraw]);
+
+  const applyLiveTransform = useCallback(
+    (nextPan: { x: number; y: number }, nextZoom?: number) => {
+      const z = nextZoom ?? zoomRef.current;
+      panRef.current = nextPan;
+      if (nextZoom !== undefined) zoomRef.current = nextZoom;
+
+      if (overlayRef.current) {
+        overlayRef.current.style.transform = `translate3d(${nextPan.x}px, ${nextPan.y}px, 0) scale(${z})`;
+      }
+      if (hudTextRef.current) {
+        const curNote = renderDataRef.current.note;
+        if (curNote.layoutMode === 'vertical') {
+          const curViewport = renderDataRef.current.viewportSize;
+          const worldCenterY = Math.max(0, (curViewport.h * 0.45 - nextPan.y) / z);
+          const pageNum = Math.max(1, Math.floor(worldCenterY / PDF_SLICE_HEIGHT) + 1);
+          const totPages = Math.max(1, Math.ceil(curNote.pageHeight / PDF_SLICE_HEIGHT));
+          hudTextRef.current.textContent = `Page ${pageNum} / ${totPages}`;
+        } else {
+          hudTextRef.current.textContent = `${Math.round(-nextPan.x)}, ${Math.round(-nextPan.y)}`;
+        }
+      }
+
+      staticDirtyRef.current = true;
+      scheduleDraw();
+    },
+    [scheduleDraw]
+  );
 
   useEffect(() => {
     const el = containerRef.current;
@@ -211,12 +511,16 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
     const updateRect = () => {
       const rect = el.getBoundingClientRect();
       setViewportSize({ w: rect.width, h: rect.height });
-      if (note.layoutMode === 'vertical' && isInitial) {
-        const centeredX = Math.max(
-          16,
-          Math.round((rect.width - NOTEBOOK_PAGE_WIDTH * zoom) / 2)
-        );
-        setPan((prev) => ({ x: centeredX, y: prev.y }));
+      if (isInitial) {
+        const initialPan =
+          note.layoutMode === 'vertical'
+            ? {
+                x: Math.max(16, Math.round((rect.width - NOTEBOOK_PAGE_WIDTH * zoomRef.current) / 2)),
+                y: 24,
+              }
+            : { x: 0, y: 24 };
+        panRef.current = initialPan;
+        setPan(initialPan);
       }
       isInitial = false;
     };
@@ -225,9 +529,14 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       const rect = entries[0]?.contentRect;
       if (!rect) return;
       setViewportSize({ w: rect.width, h: rect.height });
-      if (note.layoutMode === 'vertical' && NOTEBOOK_PAGE_WIDTH * zoom <= rect.width - 24) {
-        const centeredX = Math.round((rect.width - NOTEBOOK_PAGE_WIDTH * zoom) / 2);
-        setPan((prev) => ({ x: centeredX, y: prev.y }));
+      if (
+        note.layoutMode === 'vertical' &&
+        NOTEBOOK_PAGE_WIDTH * zoomRef.current <= rect.width - 24
+      ) {
+        const centeredX = Math.round((rect.width - NOTEBOOK_PAGE_WIDTH * zoomRef.current) / 2);
+        const nextPan = { x: centeredX, y: panRef.current.y };
+        panRef.current = nextPan;
+        setPan(nextPan);
       }
     });
     ro.observe(el);
@@ -235,6 +544,7 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
   }, [note.id, note.layoutMode]);
 
   useEffect(() => {
+    zoomRef.current = zoom;
     if (
       note.layoutMode === 'vertical' &&
       viewportSize.w > 0 &&
@@ -242,13 +552,57 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       !pinchStateRef.current
     ) {
       const centeredX = Math.round((viewportSize.w - NOTEBOOK_PAGE_WIDTH * zoom) / 2);
-      setPan((prev) => (prev.x === centeredX ? prev : { x: centeredX, y: prev.y }));
+      if (panRef.current.x !== centeredX) {
+        const nextPan = { x: centeredX, y: panRef.current.y };
+        panRef.current = nextPan;
+        setPan(nextPan);
+      }
     }
-  }, [note.layoutMode, viewportSize.w, zoom]);
+    staticDirtyRef.current = true;
+    scheduleDraw();
+  }, [note.layoutMode, viewportSize.w, zoom, scheduleDraw]);
+
+  useEffect(() => {
+    panRef.current = pan;
+    staticDirtyRef.current = true;
+    scheduleDraw();
+  }, [pan, scheduleDraw]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const nextW = Math.max(1, Math.floor(viewportSize.w * dpr));
+    const nextH = Math.max(1, Math.floor(viewportSize.h * dpr));
+    if (canvas.width !== nextW || canvas.height !== nextH) {
+      canvas.width = nextW;
+      canvas.height = nextH;
+      if (staticCanvasRef.current) {
+        staticCanvasRef.current.width = nextW;
+        staticCanvasRef.current.height = nextH;
+      }
+      staticDirtyRef.current = true;
+      scheduleDraw();
+    }
+  }, [viewportSize.w, viewportSize.h, scheduleDraw]);
+
+  useEffect(() => {
+    staticDirtyRef.current = true;
+    scheduleDraw();
+  }, [
+    note.paperTheme,
+    note.paperTemplate,
+    note.layoutMode,
+    note.pageHeight,
+    strokes,
+    annotations,
+    selectedStrokeIds,
+    scheduleDraw,
+  ]);
 
   useEffect(() => {
     setSelectedStrokeIds([]);
-    setLassoPoly([]);
+    lassoPolyRef.current = [];
   }, [note.id, activeTool]);
 
   const prevColorRef = useRef(activeColor);
@@ -349,186 +703,32 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       const rect = containerRef.current?.getBoundingClientRect();
       const sx = clientX - (rect?.left ?? 0);
       const sy = clientY - (rect?.top ?? 0);
-      return [(sx - pan.x) / zoom, (sy - pan.y) / zoom];
+      const curPan = panRef.current;
+      const curZoom = zoomRef.current;
+      return [(sx - curPan.x) / curZoom, (sy - curPan.y) / curZoom];
     },
-    [pan.x, pan.y, zoom]
+    []
   );
 
-  // Render Canvas Frame
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.floor(viewportSize.w * dpr));
-    canvas.height = Math.max(1, Math.floor(viewportSize.h * dpr));
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.translate(pan.x, pan.y);
-    ctx.scale(zoom, zoom);
-
-    const viewBounds = {
-      minX: -pan.x / zoom - 100,
-      minY: -pan.y / zoom - 100,
-      maxX: (viewportSize.w - pan.x) / zoom + 100,
-      maxY: (viewportSize.h - pan.y) / zoom + 100,
-    };
-
-    drawPaperBackground(ctx, {
-      theme: note.paperTheme,
-      template: note.paperTemplate,
-      layoutMode: note.layoutMode,
-      pageHeight: note.pageHeight,
-      viewBounds,
-    });
-
-    const dimmedIds = new Set<string>();
-    for (const ann of annotations) {
-      if (ann.status === 'active' && ann.revealState === 'ghost') {
-        for (const sid of ann.targetStrokeIds) dimmedIds.add(sid);
-      }
-    }
-    const selectedSet = new Set(selectedStrokeIds);
-    const liveDrag = dragSelectionRef.current;
-    const liveScale = scaleSelectionRef.current;
-
-    for (const s of strokes) {
-      if (erasedIdsInGestureRef.current.has(s.id)) continue;
-
-      const isSelected = selectedSet.has(s.id);
-      const ox = isSelected && liveDrag ? liveDrag.dx : 0;
-      const oy = isSelected && liveDrag ? liveDrag.dy : 0;
-      const scaleXf =
-        isSelected && liveScale
-          ? {
-              originX: liveScale.originX,
-              originY: liveScale.originY,
-              scaleX: liveScale.scaleX,
-              scaleY: liveScale.scaleY,
-            }
-          : undefined;
-
-      if (
-        !scaleXf &&
-        (s.bbox[2] + ox < viewBounds.minX ||
-          s.bbox[0] + ox > viewBounds.maxX ||
-          s.bbox[3] + oy < viewBounds.minY ||
-          s.bbox[1] + oy > viewBounds.maxY)
-      ) {
-        continue;
-      }
-      drawSingleStroke(ctx, s, note.paperTheme, {
-        dimmed: dimmedIds.has(s.id),
-        selected: isSelected,
-        offsetX: ox,
-        offsetY: oy,
-        scaleTransform: scaleXf,
-      });
-    }
-
-    // Active stroke in progress
-    if (drawingModeRef.current === 'ink' && activePointsRef.current.length > 0) {
-      if (snappedShapeRef.current) {
-        drawSingleStroke(
-          ctx,
-          {
-            tool: 'shape',
-            shapeKind: snappedShapeRef.current.kind,
-            semanticColor: activeColor,
-            width: strokeWidth,
-            opacity: 1,
-            points: snappedShapeRef.current.points,
-          },
-          note.paperTheme
-        );
-      } else {
-        drawSingleStroke(
-          ctx,
-          {
-            tool:
-              activeTool === 'highlighter'
-                ? 'highlighter'
-                : activeTool === 'shape'
-                  ? 'shape'
-                  : 'pen',
-            shapeKind: activeTool === 'shape' ? activeShapeKind : undefined,
-            semanticColor: activeColor,
-            width: strokeWidth,
-            opacity: 1,
-            points: activePointsRef.current,
-          },
-          note.paperTheme
-        );
-      }
-    }
-
-    // Glowing Laser Pointer Trails
-    if (laserTrailsRef.current.length > 0) {
-      drawLaserTrails(ctx, laserTrailsRef.current, Date.now());
-    }
-
-    // Active Lasso loop preview
-    if (lassoPoly.length > 1) {
-      ctx.save();
-      ctx.strokeStyle = '#818cf8';
-      ctx.fillStyle = 'rgba(99, 102, 241, 0.08)';
-      ctx.lineWidth = 1.6 / zoom;
-      ctx.setLineDash([6 / zoom, 5 / zoom]);
-      ctx.beginPath();
-      ctx.moveTo(lassoPoly[0][0], lassoPoly[0][1]);
-      for (let i = 1; i < lassoPoly.length; i++) {
-        ctx.lineTo(lassoPoly[i][0], lassoPoly[i][1]);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    drawAnnotationUnderlines(ctx, annotations);
-
-    if (drawingModeRef.current === 'eraser' && eraseCursorRef.current) {
-      const [ex, ey] = eraseCursorRef.current;
-      const r = (precisionEraser ? 8 : 14) / zoom;
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(ex, ey, r, 0, Math.PI * 2);
-      ctx.fillStyle = precisionEraser
-        ? 'rgba(99, 102, 241, 0.16)'
-        : 'rgba(244, 63, 94, 0.14)';
-      ctx.strokeStyle = precisionEraser
-        ? 'rgba(129, 140, 248, 0.9)'
-        : 'rgba(251, 113, 133, 0.85)';
-      ctx.lineWidth = 1.5 / zoom;
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    ctx.restore();
-  });
-
   const eraseSweep = useCallback(
-    async (wx: number, wy: number, prevWx: number, prevWy: number) => {
-      const radius = (precisionEraser ? 7.5 : 13) / zoom;
-      const newlyHit = strokes.filter(
+    (wx: number, wy: number, prevWx: number, prevWy: number) => {
+      const radius = (precisionEraser ? 7.5 : 13) / zoomRef.current;
+      const newlyHitOriginal = strokes.filter(
         (s) =>
           !erasedIdsInGestureRef.current.has(s.id) &&
           doesEraserHitStroke(s, wx, wy, prevWx, prevWy, radius)
       );
+      const newlyHitTempSplits = precisionEraser
+        ? splitAddedInGestureRef.current.filter((s) =>
+            doesEraserHitStroke(s, wx, wy, prevWx, prevWy, radius)
+          )
+        : [];
 
-      if (newlyHit.length === 0) return;
+      if (newlyHitOriginal.length === 0 && newlyHitTempSplits.length === 0) return;
 
-      const hitIds: string[] = [];
-      const replacementSubStrokes: Stroke[] = [];
-
-      for (const h of newlyHit) {
+      for (const h of newlyHitOriginal) {
         erasedIdsInGestureRef.current.add(h.id);
         erasedStrokesInGestureRef.current.push(h);
-        hitIds.push(h.id);
 
         if (precisionEraser) {
           const runs = splitStrokeByEraser(h, wx, wy, prevWx, prevWy, radius);
@@ -541,30 +741,121 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
                 bbox: computePointsBBox(runPts, h.width + 3),
                 createdAt: h.createdAt,
               };
-              replacementSubStrokes.push(subStroke);
               splitAddedInGestureRef.current.push(subStroke);
             }
           }
         }
       }
 
-      forceRenderTick((n) => n + 1);
-      await db.transaction('rw', db.strokes, async () => {
-        await db.strokes.bulkDelete(hitIds);
-        if (replacementSubStrokes.length > 0) {
-          await db.strokes.bulkAdd(replacementSubStrokes);
+      if (newlyHitTempSplits.length > 0) {
+        const hitTempSet = new Set(newlyHitTempSplits.map((s) => s.id));
+        const kept = splitAddedInGestureRef.current.filter((s) => !hitTempSet.has(s.id));
+        for (const h of newlyHitTempSplits) {
+          const runs = splitStrokeByEraser(h, wx, wy, prevWx, prevWy, radius);
+          if (runs && runs.length > 0) {
+            for (const runPts of runs) {
+              kept.push({
+                ...h,
+                id: uid('stk'),
+                points: runPts,
+                bbox: computePointsBBox(runPts, h.width + 3),
+                createdAt: h.createdAt,
+              });
+            }
+          }
+        }
+        splitAddedInGestureRef.current = kept;
+      }
+
+      staticDirtyRef.current = true;
+      scheduleDraw();
+    },
+    [precisionEraser, strokes, scheduleDraw]
+  );
+
+  const emitSPenBarrelState = (barrel: boolean) => {
+    window.dispatchEvent(
+      new CustomEvent('spen-hardware-state', {
+        detail: { detected: true, barrel },
+      })
+    );
+  };
+
+  /** Commits any strokes erased/split during the active eraser gesture in one batched DB transaction. */
+  const finishEraserGesture = useCallback(
+    async (emitBarrelOff = false) => {
+      drawingModeRef.current = 'none';
+      eraseCursorRef.current = null;
+      if (emitBarrelOff) emitSPenBarrelState(false);
+
+      const batchDeleted = erasedStrokesInGestureRef.current;
+      const batchSplitAdded = splitAddedInGestureRef.current;
+      erasedIdsInGestureRef.current = new Set();
+      erasedStrokesInGestureRef.current = [];
+      splitAddedInGestureRef.current = [];
+      staticDirtyRef.current = true;
+      scheduleDraw();
+
+      if (batchDeleted.length === 0 && batchSplitAdded.length === 0) return;
+
+      const hitIds = batchDeleted.map((s) => s.id);
+      const hitSet = new Set(hitIds);
+      const resolvedAnns = annotations.filter(
+        (ann) =>
+          ann.status === 'active' && ann.targetStrokeIds.some((id) => hitSet.has(id))
+      );
+
+      await db.transaction('rw', db.strokes, db.ghostAnnotations, async () => {
+        if (hitIds.length > 0) {
+          await db.strokes.bulkDelete(hitIds);
+        }
+        if (batchSplitAdded.length > 0) {
+          await db.strokes.bulkAdd(batchSplitAdded);
+        }
+        for (const ann of resolvedAnns) {
+          await db.ghostAnnotations.update(ann.id, { status: 'resolved' });
         }
       });
 
-      const hitSet = new Set(hitIds);
-      for (const ann of annotations) {
-        if (ann.status === 'active' && ann.targetStrokeIds.some((id) => hitSet.has(id))) {
-          await db.ghostAnnotations.update(ann.id, { status: 'resolved' });
-          await incrementPatternResolved(ann.categorySlug);
-        }
+      for (const ann of resolvedAnns) {
+        await incrementPatternResolved(ann.categorySlug);
+      }
+
+      if (batchSplitAdded.length > 0) {
+        onStrokesReplaced(batchDeleted, batchSplitAdded);
+      } else if (batchDeleted.length > 0) {
+        onStrokesDeleted(batchDeleted);
       }
     },
-    [annotations, precisionEraser, strokes, zoom]
+    [annotations, onStrokesDeleted, onStrokesReplaced, scheduleDraw]
+  );
+
+  const clearHoldTimer = useCallback(() => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    holdAnchorRef.current = null;
+  }, []);
+
+  /** Transitions immediately into S Pen barrel-eraser mode at world coordinates `(wx, wy)`. */
+  const activateBarrelEraserAt = useCallback(
+    (wx: number, wy: number) => {
+      clearHoldTimer();
+      activePointsRef.current = [];
+      snappedShapeRef.current = null;
+      if (drawingModeRef.current !== 'eraser') {
+        erasedIdsInGestureRef.current = new Set();
+        erasedStrokesInGestureRef.current = [];
+        splitAddedInGestureRef.current = [];
+        drawingModeRef.current = 'eraser';
+      }
+      eraseCursorRef.current = [wx, wy];
+      emitSPenBarrelState(true);
+      eraseSweep(wx, wy, wx, wy);
+      scheduleDraw();
+    },
+    [clearHoldTimer, eraseSweep, scheduleDraw]
   );
 
   const selectionBBox = React.useMemo((): [number, number, number, number] | null => {
@@ -584,14 +875,6 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
     }
     return [minX, minY, maxX, maxY];
   }, [selectedStrokeIds, strokes]);
-
-  const clearHoldTimer = () => {
-    if (holdTimerRef.current !== null) {
-      window.clearTimeout(holdTimerRef.current);
-      holdTimerRef.current = null;
-    }
-    holdAnchorRef.current = null;
-  };
 
   const handleStartScaleResize = (e: React.PointerEvent) => {
     e.stopPropagation();
@@ -641,9 +924,9 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
           dist: Math.max(20, dist),
           midX,
           midY,
-          startPanX: pan.x,
-          startPanY: pan.y,
-          startZoom: zoom,
+          startPanX: panRef.current.x,
+          startPanY: panRef.current.y,
+          startZoom: zoomRef.current,
         };
         return;
       }
@@ -655,8 +938,8 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
         panStartRef.current = {
           clientX: e.clientX,
           clientY: e.clientY,
-          origPanX: pan.x,
-          origPanY: pan.y,
+          origPanX: panRef.current.x,
+          origPanY: panRef.current.y,
         };
         return;
       }
@@ -678,8 +961,8 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       panStartRef.current = {
         clientX: e.clientX,
         clientY: e.clientY,
-        origPanX: pan.x,
-        origPanY: pan.y,
+        origPanX: panRef.current.x,
+        origPanY: panRef.current.y,
       };
       return;
     }
@@ -726,8 +1009,8 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       erasedStrokesInGestureRef.current = [];
       splitAddedInGestureRef.current = [];
       onPointerActivityChange(true);
-      forceRenderTick((n) => n + 1);
-      await eraseSweep(wx, wy, wx, wy);
+      eraseSweep(wx, wy, wx, wy);
+      scheduleDraw();
       return;
     }
 
@@ -742,7 +1025,8 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
         points: [[wx, wy]],
         lastUpdatedAt: Date.now(),
       });
-      forceRenderTick((n) => n + 1);
+      startLaserLoop();
+      scheduleDraw();
       return;
     }
 
@@ -765,7 +1049,8 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       } else {
         setSelectedStrokeIds([]);
         drawingModeRef.current = 'lasso';
-        setLassoPoly([[wx, wy]]);
+        lassoPolyRef.current = [[wx, wy]];
+        scheduleDraw();
       }
       return;
     }
@@ -777,10 +1062,10 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
     const pressure = e.pointerType === 'pen' ? Math.max(0.15, e.pressure || 0.55) : 0.5;
     activePointsRef.current = [[wx, wy, pressure]];
     holdAnchorRef.current = [wx, wy];
-    forceRenderTick((n) => n + 1);
+    scheduleDraw();
   };
 
-  const handlePointerMove = async (e: React.PointerEvent<HTMLDivElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'touch' && activePointerTypeRef.current === 'pen') {
       return;
     }
@@ -810,11 +1095,13 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
         const nextPanY =
           curSy - (startSy - pinchStateRef.current.startPanY) * actualRatio;
 
-        onChangeZoom(nextZoom);
-        setPan({
-          x: nextPanX,
-          y: note.layoutMode === 'vertical' ? Math.min(100, nextPanY) : nextPanY,
-        });
+        applyLiveTransform(
+          {
+            x: nextPanX,
+            y: note.layoutMode === 'vertical' ? Math.min(100, nextPanY) : nextPanY,
+          },
+          nextZoom
+        );
         return;
       }
     }
@@ -831,9 +1118,9 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       const dy = e.clientY - panStartRef.current.clientY;
       const lockHorizontal =
         note.layoutMode === 'vertical' &&
-        NOTEBOOK_PAGE_WIDTH * zoom <= viewportSize.w - 24;
+        NOTEBOOK_PAGE_WIDTH * zoomRef.current <= viewportSize.w - 24;
       const rawPanY = panStartRef.current.origPanY + dy;
-      setPan({
+      applyLiveTransform({
         x: lockHorizontal
           ? panStartRef.current.origPanX
           : panStartRef.current.origPanX + dx,
@@ -848,20 +1135,10 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
     // If the S Pen barrel button was pressed while hovering (before tip contact) or after a pointercancel,
     // drawingModeRef.current may still be 'none' during pointermove. Activate eraser immediately!
     if (barrelHeld && drawingModeRef.current !== 'eraser') {
-      clearHoldTimer();
-      activePointsRef.current = [];
-      snappedShapeRef.current = null;
       activePointerIdRef.current = e.pointerId;
       activePointerTypeRef.current = e.pointerType;
-      erasedIdsInGestureRef.current = new Set();
-      erasedStrokesInGestureRef.current = [];
-      splitAddedInGestureRef.current = [];
-      drawingModeRef.current = 'eraser';
-      window.dispatchEvent(
-        new CustomEvent('spen-hardware-state', {
-          detail: { detected: true, barrel: true },
-        })
-      );
+      const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+      activateBarrelEraserAt(wx, wy);
     } else if (
       !barrelHeld &&
       drawingModeRef.current === 'eraser' &&
@@ -869,24 +1146,7 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       (e.buttons ?? 0) === 0
     ) {
       // User released the S Pen barrel button while hovering
-      drawingModeRef.current = 'none';
-      eraseCursorRef.current = null;
-      window.dispatchEvent(
-        new CustomEvent('spen-hardware-state', {
-          detail: { detected: true, barrel: false },
-        })
-      );
-      const batchDeleted = erasedStrokesInGestureRef.current;
-      const batchSplitAdded = splitAddedInGestureRef.current;
-      erasedIdsInGestureRef.current = new Set();
-      erasedStrokesInGestureRef.current = [];
-      splitAddedInGestureRef.current = [];
-      forceRenderTick((n) => n + 1);
-      if (batchSplitAdded.length > 0) {
-        onStrokesReplaced(batchDeleted, batchSplitAdded);
-      } else if (batchDeleted.length > 0) {
-        onStrokesDeleted(batchDeleted);
-      }
+      void finishEraserGesture(true);
       return;
     }
 
@@ -894,6 +1154,7 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
 
     const nativeEvt = e.nativeEvent as PointerEvent;
     const coalesced = nativeEvt.getCoalescedEvents?.() ?? [nativeEvt];
+    const curZoom = zoomRef.current;
 
     if (drawingModeRef.current === 'laser') {
       const trail = laserTrailsRef.current.find(
@@ -902,10 +1163,14 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       if (trail) {
         for (const ptEvt of coalesced) {
           const [wx, wy] = screenToWorld(ptEvt.clientX, ptEvt.clientY);
-          trail.points.push([wx, wy]);
+          const last = trail.points[trail.points.length - 1];
+          if (!last || Math.hypot(wx - last[0], wy - last[1]) >= 1.5 / curZoom) {
+            trail.points.push([wx, wy]);
+          }
         }
         trail.lastUpdatedAt = Date.now();
-        forceRenderTick((n) => n + 1);
+        startLaserLoop();
+        scheduleDraw();
       }
       return;
     }
@@ -915,26 +1180,37 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
         const [wx, wy] = screenToWorld(ptEvt.clientX, ptEvt.clientY);
         const [prevWx, prevWy] = eraseCursorRef.current ?? [wx, wy];
         eraseCursorRef.current = [wx, wy];
-        await eraseSweep(wx, wy, prevWx, prevWy);
+        eraseSweep(wx, wy, prevWx, prevWy);
       }
-      forceRenderTick((n) => n + 1);
+      scheduleDraw();
       return;
     }
 
     if (drawingModeRef.current === 'lasso') {
       const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-      setLassoPoly((prev) => [...prev, [wx, wy]]);
+      const poly = lassoPolyRef.current;
+      const last = poly[poly.length - 1];
+      if (!last || Math.hypot(wx - last[0], wy - last[1]) >= 3 / curZoom) {
+        poly.push([wx, wy]);
+        scheduleDraw();
+      }
       return;
     }
 
     if (drawingModeRef.current === 'drag-selection' && dragSelectionRef.current) {
       const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-      dragSelectionRef.current = {
-        ...dragSelectionRef.current,
-        dx: wx - dragSelectionRef.current.startWorldX,
-        dy: wy - dragSelectionRef.current.startWorldY,
-      };
-      forceRenderTick((n) => n + 1);
+      const dx = wx - dragSelectionRef.current.startWorldX;
+      const dy = wy - dragSelectionRef.current.startWorldY;
+      dragSelectionRef.current.dx = dx;
+      dragSelectionRef.current.dy = dy;
+      if (selectionFrameRef.current) {
+        selectionFrameRef.current.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+      }
+      if (selectionPillRef.current) {
+        selectionPillRef.current.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+      }
+      staticDirtyRef.current = true;
+      scheduleDraw();
       return;
     }
 
@@ -943,12 +1219,16 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       const { originX, originY, baseW, baseH } = scaleSelectionRef.current;
       const newW = Math.max(20, wx - originX);
       const newH = Math.max(20, wy - originY);
-      scaleSelectionRef.current = {
-        ...scaleSelectionRef.current,
-        scaleX: Math.min(3.5, Math.max(0.25, newW / baseW)),
-        scaleY: Math.min(3.5, Math.max(0.25, newH / baseH)),
-      };
-      forceRenderTick((n) => n + 1);
+      const sx = Math.min(3.5, Math.max(0.25, newW / baseW));
+      const sy = Math.min(3.5, Math.max(0.25, newH / baseH));
+      scaleSelectionRef.current.scaleX = sx;
+      scaleSelectionRef.current.scaleY = sy;
+      if (selectionFrameRef.current) {
+        selectionFrameRef.current.style.width = `${baseW * sx}px`;
+        selectionFrameRef.current.style.height = `${baseH * sy}px`;
+      }
+      staticDirtyRef.current = true;
+      scheduleDraw();
       return;
     }
 
@@ -961,26 +1241,31 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
             ...snappedShapeRef.current,
             points: [startPt, [wx, wy, 0.65]],
           };
-          forceRenderTick((n) => n + 1);
+          scheduleDraw();
         }
         return;
       }
 
+      const minStep = 0.75 / curZoom;
+      const pts = activePointsRef.current;
       for (const ptEvt of coalesced) {
         const [wx, wy] = screenToWorld(ptEvt.clientX, ptEvt.clientY);
-        const pr =
-          ptEvt.pointerType === 'pen' ? Math.max(0.15, ptEvt.pressure || 0.55) : 0.5;
-        activePointsRef.current.push([wx, wy, pr]);
+        const last = pts[pts.length - 1];
+        if (!last || Math.hypot(wx - last[0], wy - last[1]) >= minStep) {
+          const pr =
+            ptEvt.pointerType === 'pen' ? Math.max(0.15, ptEvt.pressure || 0.55) : 0.5;
+          pts.push([wx, wy, pr]);
+        }
       }
 
-      if (holdToShapeEnabled && activeTool === 'pen') {
-        const latestPt = activePointsRef.current[activePointsRef.current.length - 1];
+      if (holdToShapeEnabled && activeTool === 'pen' && pts.length > 0) {
+        const latestPt = pts[pts.length - 1];
         const anchor = holdAnchorRef.current;
         const distFromAnchor = anchor
           ? Math.hypot(latestPt[0] - anchor[0], latestPt[1] - anchor[1])
           : Infinity;
 
-        if (distFromAnchor > 4.5 / zoom) {
+        if (distFromAnchor > 4.5 / curZoom) {
           clearHoldTimer();
           holdAnchorRef.current = [latestPt[0], latestPt[1]];
           holdTimerRef.current = window.setTimeout(() => {
@@ -991,45 +1276,31 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
                 points: detected.snappedPoints,
               };
               navigator.vibrate?.(12);
-              forceRenderTick((n) => n + 1);
+              scheduleDraw();
             }
           }, 440);
         }
       }
 
-      forceRenderTick((n) => n + 1);
+      scheduleDraw();
     }
   };
 
   const handlePointerUpOrCancel = async (e: React.PointerEvent<HTMLDivElement>) => {
     touchPointersRef.current.delete(e.pointerId);
-    if (touchPointersRef.current.size < 2) {
+    if (touchPointersRef.current.size < 2 && pinchStateRef.current) {
       pinchStateRef.current = null;
+      setPan(panRef.current);
+      onChangeZoom(zoomRef.current);
     }
 
     // In Chrome on Android, pressing the S Pen tip while holding the S Pen side button
     // fires pointerdown followed ~15ms later by pointercancel (before streaming pointermove + contextmenu).
     // Convert a pen pointercancel directly into an active S Pen Barrel Eraser latch!
     if (e.type === 'pointercancel' && e.pointerType === 'pen') {
-      clearHoldTimer();
-      activePointsRef.current = [];
-      snappedShapeRef.current = null;
       sPenBarrelLatchUntilRef.current = Date.now() + 600;
       const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-      if (drawingModeRef.current !== 'eraser') {
-        erasedIdsInGestureRef.current = new Set();
-        erasedStrokesInGestureRef.current = [];
-        splitAddedInGestureRef.current = [];
-        drawingModeRef.current = 'eraser';
-      }
-      eraseCursorRef.current = [wx, wy];
-      window.dispatchEvent(
-        new CustomEvent('spen-hardware-state', {
-          detail: { detected: true, barrel: true },
-        })
-      );
-      forceRenderTick((n) => n + 1);
-      await eraseSweep(wx, wy, wx, wy);
+      activateBarrelEraserAt(wx, wy);
       return;
     }
 
@@ -1050,35 +1321,28 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
     panStartRef.current = null;
     onPointerActivityChange(false);
 
+    if (mode === 'pan') {
+      setPan(panRef.current);
+      return;
+    }
+
     if (mode === 'laser') {
-      forceRenderTick((n) => n + 1);
+      scheduleDraw();
       return;
     }
 
     if (mode === 'eraser') {
-      window.dispatchEvent(
-        new CustomEvent('spen-hardware-state', {
-          detail: { detected: true, barrel: false },
-        })
-      );
-      const batchDeleted = erasedStrokesInGestureRef.current;
-      const batchSplitAdded = splitAddedInGestureRef.current;
-      erasedIdsInGestureRef.current = new Set();
-      erasedStrokesInGestureRef.current = [];
-      splitAddedInGestureRef.current = [];
-      forceRenderTick((n) => n + 1);
-      if (batchSplitAdded.length > 0) {
-        onStrokesReplaced(batchDeleted, batchSplitAdded);
-      } else if (batchDeleted.length > 0) {
-        onStrokesDeleted(batchDeleted);
-      }
+      await finishEraserGesture(true);
       return;
     }
 
     if (mode === 'drag-selection' && dragSelectionRef.current) {
       const { dx, dy } = dragSelectionRef.current;
       dragSelectionRef.current = null;
-      forceRenderTick((n) => n + 1);
+      if (selectionFrameRef.current) selectionFrameRef.current.style.transform = '';
+      if (selectionPillRef.current) selectionPillRef.current.style.transform = '';
+      staticDirtyRef.current = true;
+      scheduleDraw();
       if (Math.hypot(dx, dy) >= 1 && selectedStrokeIds.length > 0) {
         const selSet = new Set(selectedStrokeIds);
         const toUpdate = strokes.filter((s) => selSet.has(s.id));
@@ -1098,7 +1362,8 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
     if (mode === 'scale-selection' && scaleSelectionRef.current) {
       const { originX, originY, scaleX, scaleY } = scaleSelectionRef.current;
       scaleSelectionRef.current = null;
-      forceRenderTick((n) => n + 1);
+      staticDirtyRef.current = true;
+      scheduleDraw();
       if (
         (Math.abs(scaleX - 1) > 0.02 || Math.abs(scaleY - 1) > 0.02) &&
         selectedStrokeIds.length > 0
@@ -1124,16 +1389,17 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
     }
 
     if (mode === 'lasso') {
-      if (lassoPoly.length >= 3) {
+      const poly = lassoPolyRef.current;
+      lassoPolyRef.current = [];
+      if (poly.length >= 3) {
         const matched = strokes
           .filter((s) =>
-            s.points.some(([px, py]) => isPointInPolygon(px, py, lassoPoly))
+            s.points.some(([px, py]) => isPointInPolygon(px, py, poly))
           )
           .map((s) => s.id);
         setSelectedStrokeIds(matched);
       }
-      setLassoPoly([]);
-      forceRenderTick((n) => n + 1);
+      scheduleDraw();
       return;
     }
 
@@ -1169,7 +1435,7 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
 
       activePointsRef.current = [];
       snappedShapeRef.current = null;
-      forceRenderTick((n) => n + 1);
+      scheduleDraw();
 
       await db.strokes.add(newStroke);
       onStrokeCommitted(newStroke);
@@ -1180,41 +1446,56 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       return;
     }
 
-    forceRenderTick((n) => n + 1);
+    scheduleDraw();
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const curZoom = zoomRef.current;
+    const curPan = panRef.current;
+
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.1 : 0.9;
-      const nextZoom = Math.min(2.6, Math.max(0.45, +(zoom * factor).toFixed(2)));
-      if (nextZoom === zoom) return;
+      const nextZoom = Math.min(2.6, Math.max(0.45, +(curZoom * factor).toFixed(2)));
+      if (nextZoom === curZoom) return;
 
       const rect = containerRef.current?.getBoundingClientRect();
       const sx = e.clientX - (rect?.left ?? 0);
       const sy = e.clientY - (rect?.top ?? 0);
-      const actualRatio = nextZoom / zoom;
+      const actualRatio = nextZoom / curZoom;
 
-      const nextPanX = sx - (sx - pan.x) * actualRatio;
-      const nextPanY = sy - (sy - pan.y) * actualRatio;
-
-      onChangeZoom(nextZoom);
-      setPan({
+      const nextPanX = sx - (sx - curPan.x) * actualRatio;
+      const nextPanY = sy - (sy - curPan.y) * actualRatio;
+      const nextPan = {
         x: nextPanX,
         y: note.layoutMode === 'vertical' ? Math.min(100, nextPanY) : nextPanY,
-      });
-      return;
+      };
+
+      applyLiveTransform(nextPan, nextZoom);
+    } else {
+      const lockHorizontal =
+        note.layoutMode === 'vertical' &&
+        NOTEBOOK_PAGE_WIDTH * curZoom <= viewportSize.w - 24;
+      const nextPan = {
+        x: lockHorizontal ? curPan.x : curPan.x - e.deltaX,
+        y:
+          note.layoutMode === 'vertical'
+            ? Math.min(100, curPan.y - e.deltaY)
+            : curPan.y - e.deltaY,
+      };
+      applyLiveTransform(nextPan);
     }
-    const lockHorizontal =
-      note.layoutMode === 'vertical' &&
-      NOTEBOOK_PAGE_WIDTH * zoom <= viewportSize.w - 24;
-    setPan((prev) => ({
-      x: lockHorizontal ? prev.x : prev.x - e.deltaX,
-      y:
-        note.layoutMode === 'vertical'
-          ? Math.min(100, prev.y - e.deltaY)
-          : prev.y - e.deltaY,
-    }));
+
+    if (wheelCommitTimerRef.current !== null) {
+      window.clearTimeout(wheelCommitTimerRef.current);
+    }
+    wheelCommitTimerRef.current = window.setTimeout(() => {
+      wheelCommitTimerRef.current = null;
+      setPan(panRef.current);
+      if (zoomRef.current !== zoom) {
+        onChangeZoom(zoomRef.current);
+      }
+    }, 100);
   };
 
   const handleDeleteSelectedStrokes = async () => {
@@ -1254,8 +1535,6 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
   };
 
   const isDark = PAPER_THEMES[note.paperTheme].isDark;
-  const dragOffset = dragSelectionRef.current;
-  const scaleOffset = scaleSelectionRef.current;
 
   // Compute current PDF page index based on vertical scroll center
   const worldCenterY = Math.max(0, (viewportSize.h * 0.45 - pan.y) / zoom);
@@ -1271,28 +1550,24 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
         // Extend the barrel eraser latch so continuous dragging erases without interruption.
         sPenBarrelLatchUntilRef.current = Date.now() + 600;
         const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-        clearHoldTimer();
-        activePointsRef.current = [];
-        snappedShapeRef.current = null;
-        if (drawingModeRef.current !== 'eraser') {
-          erasedIdsInGestureRef.current = new Set();
-          erasedStrokesInGestureRef.current = [];
-          splitAddedInGestureRef.current = [];
-          drawingModeRef.current = 'eraser';
-        }
-        eraseCursorRef.current = [wx, wy];
-        window.dispatchEvent(
-          new CustomEvent('spen-hardware-state', {
-            detail: { detected: true, barrel: true },
-          })
-        );
-        forceRenderTick((n) => n + 1);
-        eraseSweep(wx, wy, wx, wy);
+        activateBarrelEraserAt(wx, wy);
       }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUpOrCancel}
       onPointerCancel={handlePointerUpOrCancel}
+      onPointerLeave={(e) => {
+        if (
+          e.pointerType === 'pen' &&
+          drawingModeRef.current === 'eraser' &&
+          activeTool !== 'eraser'
+        ) {
+          sPenBarrelLatchUntilRef.current = 0;
+          activePointerIdRef.current = null;
+          activePointerTypeRef.current = null;
+          void finishEraserGesture(true);
+        }
+      }}
       onWheel={handleWheel}
       style={{ backgroundColor: PAPER_THEMES[note.paperTheme].workspaceBg }}
       className={`relative flex-1 overflow-hidden touch-none ${
@@ -1308,9 +1583,11 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
 
       {/* World-Space Transformed DOM Overlay for Hybrid Blocks, Ghost Ink, and Lasso Actions */}
       <div
+        ref={overlayRef}
         style={{
           transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
           transformOrigin: '0 0',
+          willChange: 'transform',
         }}
         className="pointer-events-none absolute top-0 left-0"
       >
@@ -1335,13 +1612,12 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
         {selectionBBox && selectedStrokeIds.length > 0 && (
           <>
             <div
+              ref={selectionFrameRef}
               style={{
-                left: selectionBBox[0] + (dragOffset?.dx ?? 0),
-                top: selectionBBox[1] + (dragOffset?.dy ?? 0),
-                width:
-                  (selectionBBox[2] - selectionBBox[0]) * (scaleOffset?.scaleX ?? 1),
-                height:
-                  (selectionBBox[3] - selectionBBox[1]) * (scaleOffset?.scaleY ?? 1),
+                left: selectionBBox[0],
+                top: selectionBBox[1],
+                width: selectionBBox[2] - selectionBBox[0],
+                height: selectionBBox[3] - selectionBBox[1],
               }}
               className="pointer-events-none absolute z-10 rounded-lg border border-indigo-500/60 bg-indigo-500/[0.04]"
             >
@@ -1356,15 +1632,16 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
 
             {/* Machined Double-Bezel Floating Lasso Action Pill */}
             <div
+              ref={selectionPillRef}
               style={{
-                left: selectionBBox[0] + (dragOffset?.dx ?? 0),
+                left: selectionBBox[0],
                 top:
                   note.layoutMode === 'vertical'
-                    ? Math.max(8, selectionBBox[1] + (dragOffset?.dy ?? 0) - 52)
-                    : selectionBBox[1] + (dragOffset?.dy ?? 0) - 52,
+                    ? Math.max(8, selectionBBox[1] - 52)
+                    : selectionBBox[1] - 52,
               }}
               onPointerDown={(e) => e.stopPropagation()}
-              className={`mp-animate-in pointer-events-auto absolute z-20 flex items-center gap-1 rounded-2xl border p-1 text-xs backdrop-blur-xl ${
+              className={`mp-animate-in pointer-events-auto absolute z-20 flex items-center gap-1 rounded-2xl border p-1 text-xs ${
                 isDark
                   ? 'mp-surface-dark border-white/12 text-slate-100'
                   : 'mp-surface-light border-slate-200/90 text-slate-900'
@@ -1486,13 +1763,13 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       {/* Floating Bottom-Right Scroll & Origin HUD Pill */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className={`pointer-events-auto fixed right-3.5 bottom-4 z-10 hidden items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium backdrop-blur-xl md:flex ${
+        className={`pointer-events-auto fixed right-3.5 bottom-4 z-10 flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium sm:px-3 ${
           isDark
             ? 'mp-surface-dark border-white/[0.08] text-slate-300'
             : 'mp-surface-light border-slate-200/90 text-slate-700'
         }`}
       >
-        <span className="tabular-nums opacity-75">
+        <span ref={hudTextRef} className="tabular-nums opacity-75">
           {note.layoutMode === 'vertical'
             ? `Page ${currentPageNum} / ${totalPages}`
             : `${Math.round(-pan.x)}, ${Math.round(-pan.y)}`}
@@ -1520,4 +1797,4 @@ export const NoteCanvas: React.FC<NoteCanvasProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -888,7 +888,7 @@ export const App: React.FC = () => {
         {/* Single-Line Fixed-Footprint Toast Pill */}
         {toastMsg && (
           <div className="pointer-events-none fixed top-14 left-1/2 z-50 -translate-x-1/2">
-            <div className="mp-animate-in mp-surface-dark max-w-md truncate whitespace-nowrap rounded-full border border-white/12 px-4 py-1.5 text-xs font-medium text-slate-100 backdrop-blur-xl">
+            <div className="mp-animate-in mp-surface-dark max-w-md truncate whitespace-nowrap rounded-full border border-white/12 px-4 py-1.5 text-xs font-medium text-slate-100">
               {toastMsg}
             </div>
           </div>

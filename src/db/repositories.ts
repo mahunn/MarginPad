@@ -19,9 +19,9 @@ export function uid(prefix = 'id'): string {
 export const DEFAULT_SETTINGS: AppSettings = {
   id: 'singleton',
   geminiApiKey: '',
-  preferredModel: 'gemini-4-hydrogen',
+  preferredModel: 'gemini-2.5-flash',
   useServerProxy: true,
-  ollamaEnabled: true,
+  ollamaEnabled: false,
   ollamaUrl: 'http://192.168.1.92:11434',
   ollamaModel: 'qwen2.5vl:3b',
   penOnlyMode: false, // Auto-enables on first S Pen contact or manually in toolbar
@@ -111,11 +111,11 @@ async function runEnsureInitialized(): Promise<string> {
     await db.settings.put(DEFAULT_SETTINGS);
   } else {
     const patch: Partial<AppSettings> = {};
-    if (existingSettings.preferredModel !== 'gemini-4-hydrogen') {
-      patch.preferredModel = 'gemini-4-hydrogen';
+    if (!existingSettings.preferredModel) {
+      patch.preferredModel = 'gemini-2.5-flash';
     }
     if (existingSettings.ollamaUrl === undefined) {
-      patch.ollamaEnabled = true;
+      patch.ollamaEnabled = false;
       patch.ollamaUrl = 'http://192.168.1.92:11434';
       patch.ollamaModel = 'qwen2.5vl:3b';
     }

@@ -42,27 +42,19 @@ export function computePointsBBox(
 }
 
 export function getSvgPathFromStroke(points: number[][]): string {
-  if (!points.length) return '';
-  const max = points.length - 1;
-  return points
-    .reduce(
-      (acc, point, i, arr) => {
-        if (i === max) {
-          acc.push(point[0].toFixed(2), point[1].toFixed(2), 'Z');
-        } else {
-          const next = arr[i + 1];
-          acc.push(
-            point[0].toFixed(2),
-            point[1].toFixed(2),
-            ((point[0] + next[0]) / 2).toFixed(2),
-            ((point[1] + next[1]) / 2).toFixed(2)
-          );
-        }
-        return acc;
-      },
-      ['M', points[0][0].toFixed(2), points[0][1].toFixed(2), 'Q']
-    )
-    .join(' ');
+  const len = points.length;
+  if (len === 0) return '';
+  const r = (n: number) => Math.round(n * 10) / 10;
+  let d = `M ${r(points[0][0])} ${r(points[0][1])} Q`;
+  const lastIdx = len - 1;
+  for (let i = 0; i < lastIdx; i++) {
+    const p0 = points[i];
+    const p1 = points[i + 1];
+    d += ` ${r(p0[0])} ${r(p0[1])} ${r((p0[0] + p1[0]) * 0.5)} ${r((p0[1] + p1[1]) * 0.5)}`;
+  }
+  const last = points[lastIdx];
+  d += ` ${r(last[0])} ${r(last[1])} Z`;
+  return d;
 }
 
 export function drawPaperBackground(
@@ -83,13 +75,19 @@ export function drawPaperBackground(
     ctx.fillStyle = palette.workspaceBg;
     ctx.fillRect(minX, minY, maxX - minX, maxY - minY);
 
-    ctx.save();
-    ctx.shadowColor = palette.isDark ? 'rgba(0,0,0,0.72)' : 'rgba(15,23,42,0.09)';
-    ctx.shadowBlur = 28;
-    ctx.shadowOffsetY = 8;
+    // Lightweight layered page edge shadow (avoids expensive full-page Gaussian shadowBlur every frame)
+    if (!opts.forceWhiteExport) {
+      ctx.fillStyle = palette.isDark ? 'rgba(0,0,0,0.45)' : 'rgba(15,23,42,0.07)';
+      ctx.fillRect(4, 6, NOTEBOOK_PAGE_WIDTH, opts.pageHeight);
+    }
+
     ctx.fillStyle = palette.canvasBg;
     ctx.fillRect(0, 0, NOTEBOOK_PAGE_WIDTH, opts.pageHeight);
-    ctx.restore();
+    if (!opts.forceWhiteExport) {
+      ctx.strokeStyle = palette.isDark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.08)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0, 0, NOTEBOOK_PAGE_WIDTH, opts.pageHeight);
+    }
 
     drawTemplatePattern(ctx, palette.gridLine, palette.ruledMargin, opts.template, {
       left: 0,
@@ -206,7 +204,7 @@ function drawTemplatePattern(
     ctx.lineTo(cueX, rect.bottom);
     ctx.stroke();
   } else if (template === 'isometric') {
-    // Isometric 30°/60° Engineering & 3D Vector Dot Lattice
+    // Isometric 30°/60° Engineering & 3D Vector Dot Lattice (single batched path for speed)
     const rowH = 28;
     const colW = Math.round(rowH * 1.1547); // 2 / sqrt(3)
     const firstRow = Math.floor(rect.top / rowH);
@@ -214,25 +212,25 @@ function drawTemplatePattern(
     const firstCol = Math.floor(rect.left / colW);
     const lastCol = Math.ceil(rect.right / colW);
 
+    ctx.beginPath();
     for (let r = firstRow; r <= lastRow; r++) {
       const y = r * rowH;
       const xOffset = (Math.abs(r) % 2) * (colW / 2);
       for (let c = firstCol; c <= lastCol; c++) {
         const x = c * colW + xOffset;
         if (x < rect.left || x > rect.right) continue;
-        ctx.beginPath();
-        ctx.arc(x, y, 1.35, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.rect(x - 1.25, y - 1.25, 2.5, 2.5);
       }
     }
+    ctx.fill();
   } else if (template === 'dotted') {
+    ctx.beginPath();
     for (let x = startX; x <= rect.right; x += step) {
       for (let y = startY; y <= rect.bottom; y += step) {
-        ctx.beginPath();
-        ctx.arc(x, y, 1.35, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.rect(x - 1.25, y - 1.25, 2.5, 2.5);
       }
     }
+    ctx.fill();
   }
   ctx.restore();
 }
@@ -357,26 +355,28 @@ export function drawLaserTrails(
     if (fade <= 0.01) continue;
 
     ctx.save();
-    ctx.globalAlpha = fade;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-
-    // Outer neon laser aura
-    ctx.strokeStyle = '#f43f5e';
-    ctx.shadowColor = '#f43f5e';
-    ctx.shadowBlur = 16;
-    ctx.lineWidth = 6.5;
     ctx.beginPath();
     ctx.moveTo(trail.points[0][0], trail.points[0][1]);
     for (let i = 1; i < trail.points.length; i++) {
       ctx.lineTo(trail.points[i][0], trail.points[i][1]);
     }
+
+    // Layered glow without expensive canvas shadowBlur
+    ctx.globalAlpha = fade * 0.28;
+    ctx.strokeStyle = '#f43f5e';
+    ctx.lineWidth = 11;
+    ctx.stroke();
+
+    ctx.globalAlpha = fade;
+    ctx.strokeStyle = '#f43f5e';
+    ctx.lineWidth = 5.5;
     ctx.stroke();
 
     // Inner white-hot laser core
     ctx.strokeStyle = '#fff1f2';
-    ctx.shadowBlur = 4;
-    ctx.lineWidth = 2.4;
+    ctx.lineWidth = 2.2;
     ctx.stroke();
 
     // Bright laser tip dot

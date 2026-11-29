@@ -133,28 +133,43 @@ const PRACTICE_RESPONSE_SCHEMA = {
 };
 
 export const FREE_TIER_MODEL_WATERFALL = [
-  'gemini-4-hydrogen',
-  'gemini-4-carbon',
-  'gemini-3.8-flash',
-  'gemini-3.7-flash',
-  'gemini-3.5-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
   'gemini-flash-latest',
   'gemini-flash-lite-latest',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
   'gemma-4-31b-it',
   'gemma-4-26b-a4b-it',
+] as const;
+
+export const FAST_CLOUD_MODEL_OPTIONS = [
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Fast & Accurate)' },
+  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Ultra Fast)' },
+  { id: 'gemini-flash-latest', label: 'Gemini Flash Latest (Auto)' },
+  { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
 ] as const;
 
 const COOLDOWN_STORAGE_KEY = 'notepad_ai_free_model_cooldowns_v1';
 let lastActiveFreeModel: string = FREE_TIER_MODEL_WATERFALL[0];
 
-export function getActiveFreeModelName(): string {
+function buildModelCandidates(preferredModel?: string): string[] {
+  const preferred = preferredModel?.trim();
+  return preferred
+    ? [preferred, ...FREE_TIER_MODEL_WATERFALL.filter((m) => m !== preferred)]
+    : [...FREE_TIER_MODEL_WATERFALL];
+}
+
+export function getActiveFreeModelName(preferredModel?: string): string {
   const cooldowns = loadModelCooldowns();
   const now = Date.now();
-  for (const model of FREE_TIER_MODEL_WATERFALL) {
+  for (const model of buildModelCandidates(preferredModel)) {
     if (!cooldowns[model] || cooldowns[model] <= now) {
       return model;
     }
@@ -191,13 +206,149 @@ function setModelCooldown(model: string, durationMs: number): void {
   }
 }
 
+const OLLAMA_DEFAULT_URL = 'http://192.168.1.92:11434';
+const OLLAMA_DEFAULT_MODEL = 'qwen2.5vl:3b';
+const OLLAMA_TIMEOUT_MS = 35_000;
+const OLLAMA_PING_TIMEOUT_MS = 4_000;
+const PROXY_TIMEOUT_MS = 30_000;
+
+export interface GeminiConnectionResult {
+  ok: boolean;
+  activeModel: string;
+  latencyMs: number;
+  message: string;
+}
+
+export interface OllamaConnectionResult {
+  ok: boolean;
+  baseUrl: string;
+  models: string[];
+  hasTargetModel: boolean;
+  message: string;
+}
+
 const snapshotAnalysisCache = new Map<string, MentorAnalysisResult>();
 
-function getSnapshotCacheKey(snapshot: ClusteredSnapshot): string {
+export function clearMentorAnalysisCache(): void {
+  snapshotAnalysisCache.clear();
+}
+
+function getSnapshotCacheKey(snapshot: ClusteredSnapshot, settings: AppSettings): string {
   const clusterPart = snapshot.clusters
     .map((c) => `${c.stepId}:${c.strokeIds.join(',')}:${c.bbox.map((n) => Math.round(n)).join(',')}`)
     .join('|');
-  return `${clusterPart}::ctx=${snapshot.nearbyTextContext}`;
+  const providerPart = settings.ollamaEnabled
+    ? `ollama:${normalizeOllamaUrl(settings.ollamaUrl)}:${(settings.ollamaModel || OLLAMA_DEFAULT_MODEL).trim()}`
+    : `cloud:${Boolean(settings.geminiApiKey.trim())}:${settings.preferredModel || ''}:${Boolean(settings.useServerProxy)}`;
+  return `${providerPart}::${clusterPart}::ctx=${snapshot.nearbyTextContext}`;
+}
+
+export function normalizeOllamaUrl(raw?: string): string {
+  const trimmed = (raw || OLLAMA_DEFAULT_URL).trim().replace(/\/+$/, '');
+  if (!trimmed) return OLLAMA_DEFAULT_URL;
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+function diagnoseOllamaError(err: unknown, baseUrl: string): Error {
+  const isHttpsPage =
+    typeof window !== 'undefined' &&
+    window.location?.protocol === 'https:' &&
+    baseUrl.startsWith('http://');
+  if (isHttpsPage) {
+    return new Error(
+      `HTTPS blocks local HTTP Ollama (${baseUrl}) — open MarginPad locally or tunnel Ollama via HTTPS`
+    );
+  }
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return new Error(`Ollama timed out at ${baseUrl} — check PC wake state or model load`);
+  }
+  if (err instanceof TypeError) {
+    return new Error(
+      `Ollama unreachable at ${baseUrl} — check Wi-Fi, Ollama running, and OLLAMA_ORIGINS="*"`
+    );
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+export async function testOllamaConnection(
+  rawUrl?: string,
+  targetModel?: string
+): Promise<OllamaConnectionResult> {
+  const baseUrl = normalizeOllamaUrl(rawUrl);
+  const desired = (targetModel || OLLAMA_DEFAULT_MODEL).trim();
+
+  try {
+    const resp = await fetchWithTimeout(
+      `${baseUrl}/api/tags`,
+      { method: 'GET' },
+      OLLAMA_PING_TIMEOUT_MS
+    );
+    if (!resp.ok) {
+      return {
+        ok: false,
+        baseUrl,
+        models: [],
+        hasTargetModel: false,
+        message: `Ollama responded with HTTP ${resp.status} at ${baseUrl}`,
+      };
+    }
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      models?: Array<{ name?: string; model?: string }>;
+    };
+    const models = Array.isArray(data.models)
+      ? data.models
+          .map((m) => String(m?.name || m?.model || '').trim())
+          .filter(Boolean)
+      : [];
+
+    const hasTargetModel = Boolean(
+      desired &&
+        models.some((m) => m === desired || m.startsWith(`${desired}:`))
+    );
+
+    if (models.length === 0) {
+      return {
+        ok: true,
+        baseUrl,
+        models,
+        hasTargetModel: false,
+        message: `Connected to ${baseUrl}, but no models are installed (run: ollama pull ${desired || OLLAMA_DEFAULT_MODEL})`,
+      };
+    }
+
+    return {
+      ok: true,
+      baseUrl,
+      models,
+      hasTargetModel,
+      message: hasTargetModel
+        ? `Connected (${baseUrl}) · ${desired} ready`
+        : `Connected (${baseUrl}) · "${desired}" not found (${models.length} model${models.length > 1 ? 's' : ''} installed)`,
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      baseUrl,
+      models: [],
+      hasTargetModel: false,
+      message: diagnoseOllamaError(err, baseUrl).message,
+    };
+  }
 }
 
 function parseRetryDelayMs(errMsg: string): number {
@@ -221,6 +372,16 @@ function cleanJsonOutput(rawText: string): string {
     return withoutFence.slice(firstBrace, lastBrace + 1);
   }
   return withoutFence || '{}';
+}
+
+function safeParseJsonObject<T extends Record<string, unknown>>(rawJson: string): T | null {
+  const cleaned = cleanJsonOutput(rawJson);
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === 'object' ? (parsed as T) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function callViaGenerateContent(params: {
@@ -255,6 +416,7 @@ async function callViaGenerateContent(params: {
     parts.push({ text: String(params.input ?? '') });
   }
 
+  const disableThinking = params.model.startsWith('gemini-2.5-flash');
   const response = await params.ai.models.generateContent({
     model: params.model,
     contents: [{ role: 'user', parts }],
@@ -265,10 +427,73 @@ async function callViaGenerateContent(params: {
           responseMimeType: 'application/json',
           responseJsonSchema: params.schema,
           temperature: 0.1,
+          ...(disableThinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
         },
   });
 
   return cleanJsonOutput(response.text ?? '{}');
+}
+
+export async function testGeminiConnection(
+  rawApiKey: string,
+  preferredModel?: string
+): Promise<GeminiConnectionResult> {
+  const keys = rawApiKey
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+  if (keys.length === 0) {
+    return {
+      ok: false,
+      activeModel: '',
+      latencyMs: 0,
+      message: 'Paste a Google AI Studio key first.',
+    };
+  }
+
+  const ai = new GoogleGenAI({ apiKey: keys[0], apiVersion: 'v1beta' });
+  const candidates = buildModelCandidates(preferredModel).slice(0, 4);
+  let lastMsg = 'Unable to reach Gemini API.';
+
+  for (const model of candidates) {
+    const t0 = performance.now();
+    try {
+      const disableThinking = model.startsWith('gemini-2.5-flash');
+      await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }],
+        config: {
+          maxOutputTokens: 4,
+          temperature: 0,
+          ...(disableThinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+        },
+      });
+      const latencyMs = Math.round(performance.now() - t0);
+      return {
+        ok: true,
+        activeModel: model,
+        latencyMs,
+        message: `Connected · ${model} (${latencyMs}ms)`,
+      };
+    } catch (err: unknown) {
+      lastMsg = err instanceof Error ? err.message : String(err);
+      if (/api_key_invalid|invalid api key|permission_denied/i.test(lastMsg)) {
+        return {
+          ok: false,
+          activeModel: '',
+          latencyMs: Math.round(performance.now() - t0),
+          message: 'Invalid Gemini API key — verify key in Google AI Studio.',
+        };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    activeModel: '',
+    latencyMs: 0,
+    message: `Gemini check failed: ${lastMsg.slice(0, 120)}`,
+  };
 }
 
 async function singleModelCall(params: {
@@ -288,7 +513,7 @@ async function singleModelCall(params: {
   // 1. Direct BYOK call when user has saved their own Google AI Studio key locally
   if (trimmedKey) {
     const ai = new GoogleGenAI({ apiKey: trimmedKey, apiVersion: 'v1beta' });
-    if (params.model.startsWith('gemma-')) {
+    try {
       return await callViaGenerateContent({
         ai,
         model: params.model,
@@ -296,46 +521,47 @@ async function singleModelCall(params: {
         input: params.input,
         schema: params.schema,
       });
-    }
-
-    try {
-      const interaction = await ai.interactions.create({
-        model: params.model as any,
-        system_instruction: params.systemInstruction,
-        input: params.input as any,
-        response_format: params.responseFormat as any,
-        store: false,
-      });
-      return cleanJsonOutput(interaction.output_text ?? '{}');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      // If interactions endpoint isn't supported for this model but it's not a 429 quota error, fallback to generateContent
-      if (!/429|rate limit|quota|resource_exhausted|api_key_invalid|invalid api key/i.test(msg)) {
-        return await callViaGenerateContent({
-          ai,
-          model: params.model,
-          systemInstruction: params.systemInstruction,
-          input: params.input,
-          schema: params.schema,
+      // Only try interactions.create for experimental gemini-4-* aliases that aren't 404/auth/429
+      if (
+        params.model.startsWith('gemini-4-') &&
+        !/404|not found|invalid model|429|rate limit|quota|resource_exhausted|api_key_invalid|invalid api key/i.test(msg)
+      ) {
+        const interaction = await ai.interactions.create({
+          model: params.model as any,
+          system_instruction: params.systemInstruction,
+          input: params.input as any,
+          response_format: params.responseFormat as any,
+          store: false,
         });
+        return cleanJsonOutput(interaction.output_text ?? '{}');
       }
       throw err;
     }
   }
 
   // 2. Otherwise call the /api/mentor serverless proxy (Vite dev middleware or Cloudflare Pages Function)
+  if (!params.settings.useServerProxy) {
+    throw new Error('NO_API_KEY');
+  }
+
   let resp: Response;
   try {
-    resp = await fetch('/api/mentor', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: params.model,
-        systemInstruction: params.systemInstruction,
-        input: params.input,
-        responseFormat: params.responseFormat,
-      }),
-    });
+    resp = await fetchWithTimeout(
+      '/api/mentor',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: params.model,
+          systemInstruction: params.systemInstruction,
+          input: params.input,
+          responseFormat: params.responseFormat,
+        }),
+      },
+      PROXY_TIMEOUT_MS
+    );
   } catch {
     throw new Error('NO_API_KEY');
   }
@@ -360,10 +586,8 @@ async function callLocalOllama(params: {
   input: unknown;
   schema: Record<string, unknown>;
 }): Promise<string> {
-  const baseUrl = (params.settings.ollamaUrl || 'http://192.168.1.92:11434')
-    .trim()
-    .replace(/\/+$/, '');
-  const model = (params.settings.ollamaModel || 'qwen2.5vl:3b').trim();
+  const baseUrl = normalizeOllamaUrl(params.settings.ollamaUrl);
+  const model = (params.settings.ollamaModel || OLLAMA_DEFAULT_MODEL).trim();
 
   let userText = '';
   const images: string[] = [];
@@ -380,35 +604,63 @@ async function callLocalOllama(params: {
     userText = String(params.input ?? '');
   }
 
-  const fullSystem = `You are a math OCR and step checker. Transcribe each badged step ([S1], [S2], ...) into LaTeX in transcribedSteps, check if each step follows algebraically from the previous step, and output JSON.`;
+  const fullSystem = [
+    params.systemInstruction.trim(),
+    images.length > 0
+      ? 'Respond ONLY with valid JSON matching the schema. Transcribe every labeled badge ([S1], [S2], ...) into clean LaTeX in transcribedSteps.'
+      : 'Respond ONLY with valid JSON matching the schema.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
-  const resp = await fetch(`${baseUrl}/api/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      stream: false,
-      format: params.schema,
-      options: {
-        num_ctx: 2048,
-        temperature: 0.1,
+  let resp: Response;
+  try {
+    resp = await fetchWithTimeout(
+      `${baseUrl}/api/chat`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          format: params.schema,
+          options: {
+            num_ctx: 4096,
+            temperature: images.length > 0 ? 0.1 : 0.25,
+          },
+          messages: [
+            { role: 'system', content: fullSystem },
+            {
+              role: 'user',
+              content: userText,
+              ...(images.length > 0 ? { images } : {}),
+            },
+          ],
+        }),
       },
-      messages: [
-        { role: 'system', content: fullSystem },
-        {
-          role: 'user',
-          content: userText,
-          ...(images.length > 0 ? { images } : {}),
-        },
-      ],
-    }),
-  });
-
-  if (!resp.ok) {
-    throw new Error(`Ollama (${baseUrl}) returned HTTP ${resp.status}`);
+      OLLAMA_TIMEOUT_MS
+    );
+  } catch (err: unknown) {
+    throw diagnoseOllamaError(err, baseUrl);
   }
 
-  const data = (await resp.json()) as { message?: { content?: string } };
+  if (!resp.ok) {
+    const errPayload = (await resp.json().catch(() => null)) as { error?: string } | null;
+    const detail = errPayload?.error?.trim();
+    throw new Error(
+      detail
+        ? `Ollama (${model}): ${detail}`
+        : `Ollama (${baseUrl}) returned HTTP ${resp.status}`
+    );
+  }
+
+  const data = (await resp.json()) as {
+    message?: { content?: string };
+    error?: string;
+  };
+  if (data?.error) {
+    throw new Error(`Ollama (${model}): ${data.error}`);
+  }
   return cleanJsonOutput(data?.message?.content ?? '{}');
 }
 
@@ -419,12 +671,18 @@ async function invokeGeminiInteraction(params: {
   schema: Record<string, unknown>;
   onCooldownWait?: (waitSeconds: number) => void;
 }): Promise<string> {
+  let ollamaErr: Error | null = null;
+
   // 0. If Local Wi-Fi Ollama is enabled, try local GPU first (unlimited $0 checks!)
   if (params.settings.ollamaEnabled) {
     try {
       return await callLocalOllama(params);
-    } catch (ollamaErr: unknown) {
-      if (!params.settings.geminiApiKey.trim()) {
+    } catch (err: unknown) {
+      ollamaErr = err instanceof Error ? err : new Error(String(err));
+      const hasCloudPath =
+        Boolean(params.settings.geminiApiKey.trim()) ||
+        Boolean(params.settings.useServerProxy);
+      if (!hasCloudPath) {
         throw ollamaErr;
       }
     }
@@ -445,12 +703,13 @@ async function invokeGeminiInteraction(params: {
 
   const cooldowns = loadModelCooldowns();
   const now = Date.now();
+  const baseModels = buildModelCandidates(params.settings.preferredModel);
 
   // Order models: available free models first (in quality order), followed by any whose short cooldown is closest to expiring
-  const availableModels = FREE_TIER_MODEL_WATERFALL.filter(
+  const availableModels = baseModels.filter(
     (m) => !cooldowns[m] || cooldowns[m] <= now
   );
-  const coolingModels = FREE_TIER_MODEL_WATERFALL.filter(
+  const coolingModels = baseModels.filter(
     (m) => cooldowns[m] && cooldowns[m] > now
   ).sort((a, b) => (cooldowns[a] ?? 0) - (cooldowns[b] ?? 0));
 
@@ -476,6 +735,9 @@ async function invokeGeminiInteraction(params: {
 
         if (msg === 'NO_API_KEY' || /api_key_invalid|invalid api key/i.test(msg)) {
           if (keyPool.length > 1) continue;
+          if (msg === 'NO_API_KEY' && ollamaErr) {
+            throw ollamaErr;
+          }
           throw err;
         }
 
@@ -511,7 +773,7 @@ async function invokeGeminiInteraction(params: {
     }
   }
 
-  throw lastError ?? new Error('All Free Tier models are currently cooling down.');
+  throw lastError ?? ollamaErr ?? new Error('All Free Tier models are currently cooling down.');
 }
 
 export async function analyzeHandwrittenSteps(
@@ -520,7 +782,7 @@ export async function analyzeHandwrittenSteps(
   pastBlindSpots: MistakePattern[],
   onCooldownWait?: (waitSeconds: number) => void
 ): Promise<MentorAnalysisResult> {
-  const cacheKey = getSnapshotCacheKey(snapshot);
+  const cacheKey = getSnapshotCacheKey(snapshot, settings);
   const cached = snapshotAnalysisCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -570,7 +832,11 @@ ${blindSpotSummary}`;
       onCooldownWait,
     });
 
-    const parsed = JSON.parse(rawJson) as MentorAnalysisResult;
+    const parsed = safeParseJsonObject<Partial<MentorAnalysisResult> & Record<string, unknown>>(rawJson);
+    if (!parsed) {
+      throw new Error('Mentor returned unreadable JSON — try checking again');
+    }
+
     const rawSteps = Array.isArray(parsed.transcribedSteps) ? parsed.transcribedSteps : [];
     const rawMistakes = Array.isArray(parsed.mistakes) ? parsed.mistakes : [];
 
@@ -578,6 +844,9 @@ ${blindSpotSummary}`;
     const seenStepIds = new Set<string>();
     const normalizedMistakes: DetectedStepMistake[] = [];
     for (const m of rawMistakes) {
+      if (!m || typeof m.wrongExpression !== 'string' || typeof m.ghostLatex !== 'string') {
+        continue;
+      }
       const cleanStepId = normalizeStepId(m.stepId);
       if (seenStepIds.has(cleanStepId)) continue;
 
@@ -595,10 +864,12 @@ ${blindSpotSummary}`;
       });
     }
 
-    const cleanTranscribed = rawSteps.map((s) => ({
-      stepId: normalizeStepId(s.stepId),
-      latex: s.latex,
-    }));
+    const cleanTranscribed = rawSteps
+      .filter((s) => s && typeof s.latex === 'string' && s.latex.trim().length > 0)
+      .map((s) => ({
+        stepId: normalizeStepId(s.stepId),
+        latex: s.latex.trim(),
+      }));
 
     // Hybrid Vision + Symbolic CAS Audit:
     // If the vision model transcribed the steps (e.g. qwen2.5vl:3b OCR) but missed the algebraic error
@@ -643,7 +914,9 @@ ${blindSpotSummary}`;
       hasMistake: normalizedMistakes.length > 0,
       mistakes: normalizedMistakes,
     };
-    snapshotAnalysisCache.set(cacheKey, result);
+    if (cleanTranscribed.length > 0 || normalizedMistakes.length > 0) {
+      snapshotAnalysisCache.set(cacheKey, result);
+    }
     return result;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -712,13 +985,13 @@ export async function generateSimilarPracticeProblem(
       input: `Blind spot: ${pattern.title}. Past mistake example: wrote "${latestExample?.wrongExpr ?? ''}" instead of "${latestExample?.rightLatex ?? ''}". Generate 1 similar practice problem.`,
       schema: PRACTICE_RESPONSE_SCHEMA,
     });
-    const parsed = JSON.parse(rawJson);
+    const parsed = safeParseJsonObject<Partial<PracticeMeta> & Record<string, unknown>>(rawJson);
     return {
       categorySlug: pattern.categorySlug,
       categoryTitle: pattern.title,
-      promptLatexOrText: parsed.promptLatexOrText || '\\text{Solve } 3(x - 4) = 15',
-      hint: parsed.hint || `Watch out for: ${pattern.title}`,
-      answerLatex: parsed.answerLatex || 'x = 9',
+      promptLatexOrText: parsed?.promptLatexOrText || '\\text{Solve } 3(x - 4) = 15',
+      hint: parsed?.hint || `Watch out for: ${pattern.title}`,
+      answerLatex: parsed?.answerLatex || 'x = 9',
     };
   } catch {
     // Clean offline fallback practice generator so 1-tap practice always works at $0

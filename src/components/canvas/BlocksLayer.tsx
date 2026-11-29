@@ -38,12 +38,20 @@ interface BlocksLayerProps {
   onSpawnGraphFromLatex?: (latex: string, x: number, y: number) => void;
 }
 
+const latexHtmlCache = new Map<string, string>();
+
 function renderLatexSafe(latex: string, displayMode = false): string {
+  const key = `${displayMode ? 'D' : 'I'}:${latex}`;
+  const cached = latexHtmlCache.get(key);
+  if (cached !== undefined) return cached;
   try {
-    return katex.renderToString(latex, {
+    const html = katex.renderToString(latex, {
       throwOnError: false,
       displayMode,
     });
+    if (latexHtmlCache.size > 300) latexHtmlCache.clear();
+    latexHtmlCache.set(key, html);
+    return html;
   } catch {
     return latex;
   }
@@ -336,7 +344,7 @@ const InteractiveGraphCard: React.FC<{
   );
 };
 
-export const BlocksLayer: React.FC<BlocksLayerProps> = ({
+export const BlocksLayer: React.FC<BlocksLayerProps> = React.memo(({
   blocks,
   assets,
   paperTheme,
@@ -815,4 +823,4 @@ export const BlocksLayer: React.FC<BlocksLayerProps> = ({
       })}
     </div>
   );
-};
+});

@@ -158,7 +158,7 @@ export interface MistakePattern {
 export interface AppSettings {
   id: string; // 'singleton'
   geminiApiKey: string;
-  preferredModel: 'gemini-4-hydrogen';
+  preferredModel: string;
   useServerProxy: boolean;
   ollamaEnabled?: boolean;
   ollamaUrl?: string;

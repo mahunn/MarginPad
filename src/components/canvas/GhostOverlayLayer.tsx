@@ -26,18 +26,25 @@ interface GhostOverlayLayerProps {
   onPracticeSimilar: (categorySlug: string, anchorY: number) => void;
 }
 
+const ghostMathCache = new Map<string, string>();
+
 function renderGhostMath(latex: string): string {
+  const cached = ghostMathCache.get(latex);
+  if (cached !== undefined) return cached;
   try {
-    return katex.renderToString(latex, {
+    const rendered = katex.renderToString(latex, {
       throwOnError: false,
       displayMode: false,
     });
+    if (ghostMathCache.size > 300) ghostMathCache.clear();
+    ghostMathCache.set(latex, rendered);
+    return rendered;
   } catch {
     return latex;
   }
 }
 
-export const GhostOverlayLayer: React.FC<GhostOverlayLayerProps> = ({
+export const GhostOverlayLayer: React.FC<GhostOverlayLayerProps> = React.memo(({
   annotations,
   paperTheme,
   layoutMode = 'vertical',
@@ -122,10 +129,10 @@ export const GhostOverlayLayer: React.FC<GhostOverlayLayerProps> = ({
             {!isGhost ? (
               /* MODE 1: Minimal Socratic Margin Pill */
               <div
-                className={`max-w-[276px] rounded-xl border p-2.5 text-xs shadow-xl backdrop-blur-md transition ${
+                className={`max-w-[276px] rounded-xl border p-2.5 text-xs shadow-md transition ${
                   isDark
-                    ? 'border-amber-500/30 bg-[#121622]/95 text-slate-100'
-                    : 'border-amber-300/90 bg-white/96 text-slate-900'
+                    ? 'border-amber-500/30 bg-[#121622]/96 text-slate-100'
+                    : 'border-amber-300/90 bg-white/97 text-slate-900'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -198,10 +205,10 @@ export const GhostOverlayLayer: React.FC<GhostOverlayLayerProps> = ({
               <div className="max-w-[320px] space-y-1">
                 <div className="flex items-center gap-1.5">
                   <div
-                    className={`ghost-katex rounded-xl border border-dashed px-3 py-1 tracking-wide backdrop-blur-xs ${
+                    className={`ghost-katex rounded-xl border border-dashed px-3 py-1 tracking-wide ${
                       isDark
-                        ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-300'
-                        : 'border-emerald-500/45 bg-emerald-50/90 text-emerald-800'
+                        ? 'border-emerald-400/40 bg-emerald-500/12 text-emerald-300'
+                        : 'border-emerald-500/45 bg-emerald-50/95 text-emerald-800'
                     }`}
                     dangerouslySetInnerHTML={{
                       __html: renderGhostMath(ann.ghostLatex),
@@ -254,4 +261,4 @@ export const GhostOverlayLayer: React.FC<GhostOverlayLayerProps> = ({
       })}
     </div>
   );
-};
+});

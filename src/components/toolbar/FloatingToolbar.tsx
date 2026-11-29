@@ -82,7 +82,7 @@ interface FloatingToolbarProps {
   isCheckingMentor: boolean;
 }
 
-export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
+export const FloatingToolbar: React.FC<FloatingToolbarProps> = React.memo(({
   note,
   folders,
   sidebarOpen,
@@ -187,10 +187,10 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
     <>
       {/* Constant 48px Studio Chrome Header — Never Wraps or Shifts */}
       <header
-        className={`relative z-20 flex h-12 shrink-0 select-none items-center justify-between gap-2 border-b px-3 backdrop-blur-xl transition-colors ${
+        className={`relative z-20 flex h-12 shrink-0 select-none items-center justify-between gap-2 border-b px-3 transition-colors ${
           isDark
-            ? 'mp-bezel-top-dark border-white/[0.07] bg-[#080b12]/94 text-slate-100'
-            : 'mp-bezel-top-light border-slate-200/85 bg-white/94 text-slate-900'
+            ? 'mp-bezel-top-dark border-white/[0.07] bg-[#080b12] text-slate-100'
+            : 'mp-bezel-top-light border-slate-200/85 bg-white text-slate-900'
         }`}
       >
         {/* Left: Sidebar Toggle + Folder Breadcrumb + Editable Title + Tags */}
@@ -588,10 +588,10 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       {/* Machined Double-Bezel Bottom Floating Stylus Dock (20px outer shell / 14px inner island / 10px buttons) */}
       <div className="pointer-events-none fixed inset-x-0 bottom-3.5 z-20 flex select-none justify-center px-2.5">
         <div
-          className={`pointer-events-auto rounded-[20px] border p-1 shadow-2xl backdrop-blur-2xl ${
+          className={`pointer-events-auto rounded-[20px] border p-1 shadow-lg ${
             isDark
-              ? 'border-white/[0.08] bg-black/45'
-              : 'border-slate-300/75 bg-slate-200/55'
+              ? 'border-white/[0.09] bg-[#0a0e18]/92'
+              : 'border-slate-300/80 bg-slate-100/92'
           }`}
         >
           <div
@@ -804,4 +804,4 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       </div>
     </>
   );
-};
+});

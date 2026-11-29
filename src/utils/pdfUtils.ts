@@ -143,8 +143,192 @@ function wrapCanvasText(
   return result;
 }
 
+function estimateBlockHeight(block: CanvasBlock): number {
+  if (block.type === 'practice-card') return Math.max(block.height, 118);
+  if (block.type === 'math-card' || block.type === 'graph-card') {
+    const lines = (block.graphLatex || block.content || '').split('\n').filter(Boolean);
+    return Math.max(block.height, 36 + lines.length * 24);
+  }
+  return Math.max(40, block.height);
+}
+
+function computeInfiniteContentBounds(
+  strokes: Stroke[],
+  blocks: CanvasBlock[]
+): { minX: number; minY: number; maxX: number; maxY: number } {
+  if (strokes.length === 0 && blocks.length === 0) {
+    return { minX: 0, minY: 0, maxX: NOTEBOOK_PAGE_WIDTH, maxY: 1100 };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const s of strokes) {
+    minX = Math.min(minX, s.bbox[0]);
+    minY = Math.min(minY, s.bbox[1]);
+    maxX = Math.max(maxX, s.bbox[2]);
+    maxY = Math.max(maxY, s.bbox[3]);
+  }
+  for (const b of blocks) {
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.width);
+    maxY = Math.max(maxY, b.y + estimateBlockHeight(b));
+  }
+  const pad = 64;
+  return {
+    minX: Math.floor(minX - pad),
+    minY: Math.floor(minY - pad),
+    maxX: Math.ceil(Math.max(minX + 320, maxX + pad)),
+    maxY: Math.ceil(Math.max(minY + 320, maxY + pad)),
+  };
+}
+
+function renderRegionToCanvas(opts: {
+  note: Note;
+  strokes: Stroke[];
+  blocks: CanvasBlock[];
+  loadedImages: Map<string, HTMLImageElement>;
+  bounds: { minX: number; minY: number; maxX: number; maxY: number };
+  pageHeight: number;
+  scale: number;
+}): HTMLCanvasElement {
+  const { note, strokes, blocks, loadedImages, bounds, pageHeight, scale } = opts;
+  const width = Math.max(1, bounds.maxX - bounds.minX);
+  const height = Math.max(1, bounds.maxY - bounds.minY);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  const ctx = canvas.getContext('2d')!;
+  ctx.scale(scale, scale);
+  ctx.translate(-bounds.minX, -bounds.minY);
+
+  drawPaperBackground(ctx, {
+    theme: 'light',
+    template: note.paperTemplate,
+    layoutMode: note.layoutMode,
+    pageHeight,
+    viewBounds: bounds,
+    forceWhiteExport: true,
+  });
+
+  // Draw image/pdf/text/checklist/practice-card blocks intersecting bounds
+  for (const block of blocks) {
+    const bh = estimateBlockHeight(block);
+    if (
+      block.x + block.width < bounds.minX ||
+      block.x > bounds.maxX ||
+      block.y + bh < bounds.minY ||
+      block.y > bounds.maxY
+    ) {
+      continue;
+    }
+    if ((block.type === 'image' || block.type === 'pdf-page') && block.assetId) {
+      const img = loadedImages.get(block.assetId);
+      if (img) {
+        ctx.drawImage(img, block.x, block.y, block.width, block.height);
+      }
+    } else if (block.type === 'practice-card' && block.practiceMeta) {
+      ctx.save();
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#c7d2fe';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(block.x, block.y, block.width, 118, 12);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#4f46e5';
+      ctx.font = 'bold 12px Inter, sans-serif';
+      ctx.fillText(
+        `Practice · ${block.practiceMeta.categoryTitle}`,
+        block.x + 14,
+        block.y + 22
+      );
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '15px Inter, sans-serif';
+      const cleanPrompt = block.practiceMeta.promptLatexOrText
+        .replace(/\\text\{([^}]*)\}/g, '$1')
+        .replace(/\\quad/g, '  ');
+      ctx.fillText(cleanPrompt, block.x + 14, block.y + 52);
+
+      ctx.fillStyle = '#64748b';
+      ctx.font = '12px Inter, sans-serif';
+      ctx.fillText(`Hint: ${block.practiceMeta.hint}`, block.x + 14, block.y + 82);
+      if (block.practiceMeta.revealedAnswer) {
+        ctx.fillStyle = '#059669';
+        ctx.fillText(
+          `Answer: ${block.practiceMeta.answerLatex}`,
+          block.x + 14,
+          block.y + 102
+        );
+      }
+      ctx.restore();
+    } else if (block.type === 'math-card' || block.type === 'graph-card') {
+      ctx.save();
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#c7d2fe';
+      ctx.lineWidth = 1.5;
+      const lines = (block.graphLatex || block.content || '').split('\n').filter(Boolean);
+      const boxH = Math.max(64, 36 + lines.length * 24);
+      ctx.beginPath();
+      ctx.roundRect(block.x, block.y, block.width, boxH, 10);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#4f46e5';
+      ctx.font = 'bold 11px Inter, sans-serif';
+      ctx.fillText(
+        block.type === 'graph-card' ? '2D Function Graph' : 'LaTeX Equation Card',
+        block.x + 12,
+        block.y + 18
+      );
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '14px Inter, sans-serif';
+      lines.forEach((line, idx) => {
+        ctx.fillText(line, block.x + 12, block.y + 42 + idx * 22);
+      });
+      ctx.restore();
+    } else if (block.type === 'text' || block.type === 'checklist') {
+      ctx.save();
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '15px Inter, sans-serif';
+      const rawText =
+        block.type === 'checklist'
+          ? (block.checklistItems ?? [])
+              .map((it) => `${it.checked ? '[x]' : '[ ]'} ${it.text}`)
+              .join('\n')
+          : block.content;
+      const lines = wrapCanvasText(ctx, rawText, Math.max(120, block.width - 20));
+      lines.forEach((line, idx) => {
+        ctx.fillText(line, block.x + 10, block.y + 24 + idx * 22);
+      });
+      ctx.restore();
+    }
+  }
+
+  // Draw vector strokes with forceLightForExport = true so white OLED ink becomes dark charcoal
+  for (const s of strokes) {
+    if (
+      s.bbox[2] < bounds.minX ||
+      s.bbox[0] > bounds.maxX ||
+      s.bbox[3] < bounds.minY ||
+      s.bbox[1] > bounds.maxY
+    ) {
+      continue;
+    }
+    drawSingleStroke(ctx, s, 'light', { forceLightForExport: true });
+  }
+
+  return canvas;
+}
+
 /**
- * Exports the current note to a crisp, multi-page white-paper PDF (automatically inverting OLED Dark adaptive ink to crisp dark ink).
+ * Exports the current note to a crisp white-paper PDF (automatically inverting OLED Dark adaptive ink to crisp dark ink).
+ * Supports both paginated vertical notebooks and 4-quadrant infinite canvases.
  */
 export async function exportNoteToPdf(
   note: Note,
@@ -154,23 +338,6 @@ export async function exportNoteToPdf(
   const { jsPDF } = await import('jspdf');
   const assets = await db.assets.where('noteId').equals(note.id).toArray();
   const assetMap = new Map(assets.map((a) => [a.id, a]));
-
-  // Compute vertical extent
-  let maxBottom = 1100;
-  for (const s of strokes) {
-    if (s.bbox[3] + 80 > maxBottom) maxBottom = s.bbox[3] + 80;
-  }
-  for (const b of blocks) {
-    if (b.y + b.height + 80 > maxBottom) maxBottom = b.y + b.height + 80;
-  }
-
-  const sliceHeight = 1260;
-  const totalSlices = Math.max(1, Math.ceil(maxBottom / sliceHeight));
-  const pdf = new jsPDF({
-    orientation: 'portrait',
-    unit: 'pt',
-    format: [NOTEBOOK_PAGE_WIDTH * 0.65, sliceHeight * 0.65],
-  });
 
   // Preload asset images
   const loadedImages = new Map<string, HTMLImageElement>();
@@ -183,136 +350,73 @@ export async function exportNoteToPdf(
     }
   }
 
-  for (let i = 0; i < totalSlices; i++) {
-    if (i > 0) pdf.addPage();
-    const topY = i * sliceHeight;
+  const ptScale = 0.65;
+  let pdf: InstanceType<typeof jsPDF>;
 
-    const canvas = document.createElement('canvas');
-    const scale = 1.6;
-    canvas.width = NOTEBOOK_PAGE_WIDTH * scale;
-    canvas.height = sliceHeight * scale;
-    const ctx = canvas.getContext('2d')!;
-    ctx.scale(scale, scale);
-    ctx.translate(0, -topY);
+  if (note.layoutMode === 'infinite') {
+    const bounds = computeInfiniteContentBounds(strokes, blocks);
+    const w = bounds.maxX - bounds.minX;
+    const h = bounds.maxY - bounds.minY;
+    const maxCanvasSide = 4096;
+    const renderScale = Math.min(1.6, maxCanvasSide / Math.max(w, h, 1));
+    const canvas = renderRegionToCanvas({
+      note,
+      strokes,
+      blocks,
+      loadedImages,
+      bounds,
+      pageHeight: h,
+      scale: renderScale,
+    });
+    pdf = new jsPDF({
+      orientation: w > h ? 'landscape' : 'portrait',
+      unit: 'pt',
+      format: [w * ptScale, h * ptScale],
+    });
+    pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, w * ptScale, h * ptScale);
+  } else {
+    let maxBottom = 1100;
+    for (const s of strokes) {
+      if (s.bbox[3] + 80 > maxBottom) maxBottom = s.bbox[3] + 80;
+    }
+    for (const b of blocks) {
+      if (b.y + b.height + 80 > maxBottom) maxBottom = b.y + b.height + 80;
+    }
 
-    drawPaperBackground(ctx, {
-      theme: 'light',
-      template: note.paperTemplate,
-      layoutMode: 'vertical',
-      pageHeight: totalSlices * sliceHeight,
-      viewBounds: {
-        minX: 0,
-        minY: topY,
-        maxX: NOTEBOOK_PAGE_WIDTH,
-        maxY: topY + sliceHeight,
-      },
-      forceWhiteExport: true,
+    const sliceHeight = 1260;
+    const totalSlices = Math.max(1, Math.ceil(maxBottom / sliceHeight));
+    pdf = new jsPDF({
+      orientation: 'portrait',
+      unit: 'pt',
+      format: [NOTEBOOK_PAGE_WIDTH * ptScale, sliceHeight * ptScale],
     });
 
-    // Draw image/pdf/text/checklist/practice-card blocks
-    for (const block of blocks) {
-      if (block.y + block.height < topY || block.y > topY + sliceHeight) continue;
-      if ((block.type === 'image' || block.type === 'pdf-page') && block.assetId) {
-        const img = loadedImages.get(block.assetId);
-        if (img) {
-          ctx.drawImage(img, block.x, block.y, block.width, block.height);
-        }
-      } else if (block.type === 'practice-card' && block.practiceMeta) {
-        ctx.save();
-        ctx.fillStyle = '#f8fafc';
-        ctx.strokeStyle = '#c7d2fe';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.roundRect(block.x, block.y, block.width, 118, 12);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#4f46e5';
-        ctx.font = 'bold 12px Inter, sans-serif';
-        ctx.fillText(
-          `Practice · ${block.practiceMeta.categoryTitle}`,
-          block.x + 14,
-          block.y + 22
-        );
-
-        ctx.fillStyle = '#0f172a';
-        ctx.font = '15px Inter, sans-serif';
-        const cleanPrompt = block.practiceMeta.promptLatexOrText
-          .replace(/\\text\{([^}]*)\}/g, '$1')
-          .replace(/\\quad/g, '  ');
-        ctx.fillText(cleanPrompt, block.x + 14, block.y + 52);
-
-        ctx.fillStyle = '#64748b';
-        ctx.font = '12px Inter, sans-serif';
-        ctx.fillText(`Hint: ${block.practiceMeta.hint}`, block.x + 14, block.y + 82);
-        if (block.practiceMeta.revealedAnswer) {
-          ctx.fillStyle = '#059669';
-          ctx.fillText(
-            `Answer: ${block.practiceMeta.answerLatex}`,
-            block.x + 14,
-            block.y + 102
-          );
-        }
-        ctx.restore();
-      } else if (block.type === 'math-card' || block.type === 'graph-card') {
-        ctx.save();
-        ctx.fillStyle = '#f8fafc';
-        ctx.strokeStyle = '#c7d2fe';
-        ctx.lineWidth = 1.5;
-        const lines = (block.graphLatex || block.content || '').split('\n').filter(Boolean);
-        const boxH = Math.max(64, 36 + lines.length * 24);
-        ctx.beginPath();
-        ctx.roundRect(block.x, block.y, block.width, boxH, 10);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#4f46e5';
-        ctx.font = 'bold 11px Inter, sans-serif';
-        ctx.fillText(
-          block.type === 'graph-card' ? '2D Function Graph' : 'LaTeX Equation Card',
-          block.x + 12,
-          block.y + 18
-        );
-
-        ctx.fillStyle = '#0f172a';
-        ctx.font = '14px Inter, sans-serif';
-        lines.forEach((line, idx) => {
-          ctx.fillText(line, block.x + 12, block.y + 42 + idx * 22);
-        });
-        ctx.restore();
-      } else if (block.type === 'text' || block.type === 'checklist') {
-        ctx.save();
-        ctx.fillStyle = '#0f172a';
-        ctx.font = '15px Inter, sans-serif';
-        const rawText =
-          block.type === 'checklist'
-            ? (block.checklistItems ?? [])
-                .map((it) => `${it.checked ? '[x]' : '[ ]'} ${it.text}`)
-                .join('\n')
-            : block.content;
-        const lines = wrapCanvasText(ctx, rawText, Math.max(120, block.width - 20));
-        lines.forEach((line, idx) => {
-          ctx.fillText(line, block.x + 10, block.y + 24 + idx * 22);
-        });
-        ctx.restore();
-      }
+    for (let i = 0; i < totalSlices; i++) {
+      if (i > 0) pdf.addPage();
+      const topY = i * sliceHeight;
+      const canvas = renderRegionToCanvas({
+        note,
+        strokes,
+        blocks,
+        loadedImages,
+        bounds: {
+          minX: 0,
+          minY: topY,
+          maxX: NOTEBOOK_PAGE_WIDTH,
+          maxY: topY + sliceHeight,
+        },
+        pageHeight: totalSlices * sliceHeight,
+        scale: 1.6,
+      });
+      pdf.addImage(
+        canvas.toDataURL('image/jpeg', 0.92),
+        'JPEG',
+        0,
+        0,
+        NOTEBOOK_PAGE_WIDTH * ptScale,
+        sliceHeight * ptScale
+      );
     }
-
-    // Draw vector strokes with forceLightForExport = true so white OLED ink becomes dark charcoal
-    for (const s of strokes) {
-      if (s.bbox[3] < topY || s.bbox[1] > topY + sliceHeight) continue;
-      drawSingleStroke(ctx, s, 'light', { forceLightForExport: true });
-    }
-
-    const imgData = canvas.toDataURL('image/jpeg', 0.92);
-    pdf.addImage(
-      imgData,
-      'JPEG',
-      0,
-      0,
-      NOTEBOOK_PAGE_WIDTH * 0.65,
-      sliceHeight * 0.65
-    );
   }
 
   const safeTitle = note.title.replace(/[^a-z0-9-_]+/gi, '_').slice(0, 48) || 'note';

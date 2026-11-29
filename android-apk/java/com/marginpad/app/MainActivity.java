@@ -41,7 +41,8 @@ public class MainActivity extends Activity {
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
 
-    // Hardware S Pen state tracked directly from Samsung Wacom digitizer MotionEvents
+    // Hardware S Pen state tracked directly from Samsung Wacom digitizer
+    // MotionEvents
     private volatile boolean sPenDetected = false;
     private volatile boolean sPenBarrelDown = false;
     private boolean lastNotifiedBarrel = false;
@@ -59,7 +60,8 @@ public class MainActivity extends Activity {
         webView = new WebView(this);
         webView.setBackgroundColor(0xFF06070B);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        // Prevent Android WebView from hijacking S Pen barrel-button presses as long-click text selection
+        // Prevent Android WebView from hijacking S Pen barrel-button presses as
+        // long-click text selection
         webView.setLongClickable(false);
         webView.setHapticFeedbackEnabled(false);
         webView.setOnLongClickListener(v -> true);
@@ -96,8 +98,7 @@ public class MainActivity extends Activity {
                         return new WebResourceResponse(
                                 "application/javascript",
                                 "UTF-8",
-                                new ByteArrayInputStream(noop)
-                        );
+                                new ByteArrayInputStream(noop));
                     }
 
                     if (path.startsWith("/api/")) {
@@ -105,8 +106,7 @@ public class MainActivity extends Activity {
                         WebResourceResponse resp = new WebResourceResponse(
                                 "application/json",
                                 "UTF-8",
-                                new ByteArrayInputStream(body)
-                        );
+                                new ByteArrayInputStream(body));
                         resp.setStatusCodeAndReasonPhrase(501, "Not Configured");
                         return resp;
                     }
@@ -127,8 +127,7 @@ public class MainActivity extends Activity {
                         WebResourceResponse resp = new WebResourceResponse(
                                 "text/plain",
                                 "UTF-8",
-                                new ByteArrayInputStream(notFound)
-                        );
+                                new ByteArrayInputStream(notFound));
                         resp.setStatusCodeAndReasonPhrase(404, "Not Found");
                         return resp;
                     }
@@ -142,8 +141,7 @@ public class MainActivity extends Activity {
             public boolean onShowFileChooser(
                     WebView webView,
                     ValueCallback<Uri[]> filePathCallback,
-                    FileChooserParams fileChooserParams
-            ) {
+                    FileChooserParams fileChooserParams) {
                 if (MainActivity.this.filePathCallback != null) {
                     MainActivity.this.filePathCallback.onReceiveValue(null);
                 }
@@ -153,7 +151,8 @@ public class MainActivity extends Activity {
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
                 String[] acceptTypes = fileChooserParams != null ? fileChooserParams.getAcceptTypes() : null;
-                if (acceptTypes != null && acceptTypes.length > 0 && acceptTypes[0] != null && !acceptTypes[0].isEmpty()) {
+                if (acceptTypes != null && acceptTypes.length > 0 && acceptTypes[0] != null
+                        && !acceptTypes[0].isEmpty()) {
                     intent.setType(acceptTypes[0]);
                 }
 
@@ -172,7 +171,8 @@ public class MainActivity extends Activity {
     }
 
     private boolean inspectSPenMotionEvent(MotionEvent ev) {
-        if (ev == null || ev.getPointerCount() == 0) return false;
+        if (ev == null || ev.getPointerCount() == 0)
+            return false;
         int toolType = ev.getToolType(0);
         boolean isStylus = toolType == MotionEvent.TOOL_TYPE_STYLUS
                 || toolType == MotionEvent.TOOL_TYPE_ERASER;
@@ -192,7 +192,8 @@ public class MainActivity extends Activity {
                 || actionMasked == 212;
 
         if (actionMasked == MotionEvent.ACTION_UP || actionMasked == MotionEvent.ACTION_CANCEL) {
-            // Keep barrel state true during the final UP event if it was active, then reset after
+            // Keep barrel state true during the final UP event if it was active, then reset
+            // after
             boolean wasDown = sPenBarrelDown || barrel;
             sPenBarrelDown = barrel;
             syncSPenStateToJs(sPenDetected, barrel);
@@ -205,8 +206,10 @@ public class MainActivity extends Activity {
     }
 
     private void syncSPenStateToJs(boolean detected, boolean barrel) {
-        if (webView == null) return;
-        if (detected == lastNotifiedDetected && barrel == lastNotifiedBarrel) return;
+        if (webView == null)
+            return;
+        if (detected == lastNotifiedDetected && barrel == lastNotifiedBarrel)
+            return;
         lastNotifiedDetected = detected;
         lastNotifiedBarrel = barrel;
         final String js = "window.__sPenDetected=" + detected
@@ -227,8 +230,10 @@ public class MainActivity extends Activity {
         boolean isBarrelEraser = inspectSPenMotionEvent(ev);
         if (isBarrelEraser && ev != null) {
             // Normalize MotionEvent buttonState to BUTTON_PRIMARY and TOOL_TYPE_STYLUS
-            // so Android WebView never blocks the pointer stream or triggers text-selection/contextmenu
-            // while JS reads window.__sPenBarrelActive / MarginPadAndroid.isSPenButtonDown() to erase at 120Hz!
+            // so Android WebView never blocks the pointer stream or triggers
+            // text-selection/contextmenu
+            // while JS reads window.__sPenBarrelActive /
+            // MarginPadAndroid.isSPenButtonDown() to erase at 120Hz!
             int pointerCount = ev.getPointerCount();
             MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[pointerCount];
             MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[pointerCount];
@@ -256,8 +261,7 @@ public class MainActivity extends Activity {
                     ev.getDeviceId(),
                     ev.getEdgeFlags(),
                     ev.getSource(),
-                    ev.getFlags()
-            );
+                    ev.getFlags());
             try {
                 return super.dispatchTouchEvent(cleanEv);
             } finally {
@@ -274,16 +278,26 @@ public class MainActivity extends Activity {
 
     private static String guessMimeType(String path) {
         String lower = path.toLowerCase();
-        if (lower.endsWith(".html")) return "text/html";
-        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
-        if (lower.endsWith(".css")) return "text/css";
-        if (lower.endsWith(".svg")) return "image/svg+xml";
-        if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) return "application/json";
-        if (lower.endsWith(".woff2")) return "font/woff2";
-        if (lower.endsWith(".woff")) return "font/woff";
-        if (lower.endsWith(".ttf")) return "font/ttf";
-        if (lower.endsWith(".png")) return "image/png";
-        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".html"))
+            return "text/html";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs"))
+            return "application/javascript";
+        if (lower.endsWith(".css"))
+            return "text/css";
+        if (lower.endsWith(".svg"))
+            return "image/svg+xml";
+        if (lower.endsWith(".json") || lower.endsWith(".webmanifest"))
+            return "application/json";
+        if (lower.endsWith(".woff2"))
+            return "font/woff2";
+        if (lower.endsWith(".woff"))
+            return "font/woff";
+        if (lower.endsWith(".ttf"))
+            return "font/ttf";
+        if (lower.endsWith(".png"))
+            return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg"))
+            return "image/jpeg";
         return "application/octet-stream";
     }
 
@@ -293,7 +307,7 @@ public class MainActivity extends Activity {
             if (filePathCallback != null) {
                 Uri[] results = null;
                 if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
-                    results = new Uri[]{data.getData()};
+                    results = new Uri[] { data.getData() };
                 }
                 filePathCallback.onReceiveValue(results);
                 filePathCallback = null;
@@ -348,7 +362,8 @@ public class MainActivity extends Activity {
                                     os.write(bytes);
                                 }
                             }
-                            Toast.makeText(MainActivity.this, "Saved to Downloads: " + fileName, Toast.LENGTH_SHORT).show();
+                            Toast.makeText(MainActivity.this, "Saved to Downloads: " + fileName, Toast.LENGTH_SHORT)
+                                    .show();
                             return;
                         }
                     }

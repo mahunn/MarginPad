@@ -48,7 +48,7 @@ function localMentorApiPlugin(envApiKey?: string): Plugin {
 
             const { GoogleGenAI } = await import('@google/genai');
             const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
-            const model: string = body.model || 'gemini-4-hydrogen';
+            const model: string = body.model || 'gemini-2.5-flash';
             const isGemma = model.startsWith('gemma-');
 
             const runGenerateContent = async () => {
