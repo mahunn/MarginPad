@@ -197,7 +197,8 @@ export async function fetchServerMentorStatus(force = false): Promise<ServerMent
   }
   try {
     const resp = await fetchWithTimeout('/api/mentor', { method: 'GET' }, 2500);
-    if (resp.ok) {
+    const isJson = resp.headers.get('content-type')?.includes('application/json');
+    if (resp.ok && isJson) {
       const data = (await resp.json()) as Partial<ServerMentorStatus>;
       const val: ServerMentorStatus = {
         configured: Boolean(data.configured),
@@ -560,26 +561,36 @@ async function callDirectAnthropic(params: {
     ? 'Reply OK.'
     : `${params.systemInstruction}\n\nRespond ONLY with raw valid JSON (no markdown code fences, no extra prose) matching this JSON schema:\n${JSON.stringify(params.schema || {})}`;
 
-  const resp = await fetchWithTimeout(
-    `${baseUrl}/v1/messages`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': params.apiKey,
-        Authorization: `Bearer ${params.apiKey}`,
-        'anthropic-version': '2023-06-01',
+  let resp: Response;
+  try {
+    resp = await fetchWithTimeout(
+      `${baseUrl}/v1/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': params.apiKey,
+          Authorization: `Bearer ${params.apiKey}`,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: params.model,
+          max_tokens: params.ping ? 16 : 900,
+          temperature: params.ping ? 0 : 0.1,
+          system: systemPrompt,
+          messages: [{ role: 'user', content }],
+        }),
       },
-      body: JSON.stringify({
-        model: params.model,
-        max_tokens: params.ping ? 16 : 900,
-        temperature: params.ping ? 0 : 0.1,
-        system: systemPrompt,
-        messages: [{ role: 'user', content }],
-      }),
-    },
-    PROXY_TIMEOUT_MS
-  );
+      PROXY_TIMEOUT_MS
+    );
+  } catch (err: unknown) {
+    if (err instanceof TypeError) {
+      throw new Error(
+        `Browser blocked direct call to ${baseUrl} (CORS) and /api/mentor proxy is unavailable on this deployment.`
+      );
+    }
+    throw err;
+  }
 
   const data = (await resp.json().catch(() => null)) as any;
   if (!resp.ok || data?.error) {
@@ -645,13 +656,17 @@ export async function testGeminiConnection(
           },
           15_000
         );
-        const payload = (await resp.json().catch(() => ({}))) as {
-          error?: string;
-          message?: string;
-          model?: string;
-          provider?: 'anthropic' | 'gemini';
-        };
-        if (resp.ok) {
+        const isJsonResp =
+          resp.headers.get('content-type')?.includes('application/json') ?? false;
+        const payload = isJsonResp
+          ? ((await resp.json().catch(() => ({}))) as {
+              error?: string;
+              message?: string;
+              model?: string;
+              provider?: 'anthropic' | 'gemini';
+            })
+          : {};
+        if (resp.ok && isJsonResp) {
           const latencyMs = Math.round(performance.now() - t0);
           const resolvedModel = payload.model || model;
           const resolvedProvider = payload.provider || activeProvider || 'anthropic';
@@ -663,7 +678,7 @@ export async function testGeminiConnection(
             message: `Connected (${resolvedProvider === 'anthropic' ? 'Claude' : 'Gemini'}) · ${resolvedModel} (${latencyMs}ms)`,
           };
         }
-        if ((resp.status === 404 || resp.status === 405) && firstKey.startsWith('sk-')) {
+        if ((!isJsonResp || resp.status === 404 || resp.status === 405) && firstKey.startsWith('sk-')) {
           await callDirectAnthropic({
             apiKey: firstKey,
             baseUrl: claudeBaseUrl,
@@ -787,12 +802,14 @@ async function singleModelCall(params: {
         PROXY_TIMEOUT_MS
       );
 
-      if (resp.ok) {
+      const isJsonResp =
+        resp.headers.get('content-type')?.includes('application/json') ?? false;
+      if (resp.ok && isJsonResp) {
         const data = (await resp.json()) as { outputText?: string };
         return cleanJsonOutput(data.outputText ?? '{}');
       }
 
-      if (resp.status !== 404 && resp.status !== 405 && resp.status !== 501) {
+      if (isJsonResp && resp.status !== 404 && resp.status !== 405 && resp.status !== 501) {
         const errPayload = await resp.json().catch(() => ({}));
         throw new Error(
           `${resp.status}: ${errPayload?.message || errPayload?.error || `HTTP_${resp.status}`}`

@@ -16,5 +16,5 @@
     "noUnusedParameters": false,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src", "functions"]
+  "include": ["src", "functions", "api", "shared"]
 }
