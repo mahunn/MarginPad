@@ -22,7 +22,10 @@ import {
 } from '../../db/repositories';
 import {
   clearMentorAnalysisCache,
+  detectKeyProvider,
+  FAST_CLAUDE_MODEL_OPTIONS,
   FAST_CLOUD_MODEL_OPTIONS,
+  fetchServerMentorStatus,
   getActiveFreeModelName,
   normalizeOllamaUrl,
   resetFreeTierModelCooldowns,
@@ -30,6 +33,7 @@ import {
   testOllamaConnection,
   type GeminiConnectionResult,
   type OllamaConnectionResult,
+  type ServerMentorStatus,
 } from '../../ai/geminiClient';
 
 interface SettingsModalProps {
@@ -46,10 +50,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isDarkUi,
 }) => {
   const [apiKeyInput, setApiKeyInput] = useState(settings.geminiApiKey);
+  const [claudeBaseUrlInput, setClaudeBaseUrlInput] = useState(
+    settings.claudeBaseUrl || 'https://api.mwapi.dev'
+  );
   const [showApiKey, setShowApiKey] = useState(false);
   const [isTestingGemini, setIsTestingGemini] = useState(false);
   const [geminiTestResult, setGeminiTestResult] =
     useState<GeminiConnectionResult | null>(null);
+  const [serverStatus, setServerStatus] = useState<ServerMentorStatus | null>(null);
   const [ollamaUrlInput, setOllamaUrlInput] = useState(
     settings.ollamaUrl || 'http://192.168.1.92:11434'
   );
@@ -66,16 +74,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setApiKeyInput(settings.geminiApiKey);
+    setClaudeBaseUrlInput(settings.claudeBaseUrl || 'https://api.mwapi.dev');
     setOllamaUrlInput(settings.ollamaUrl || 'http://192.168.1.92:11434');
     setOllamaModelInput(settings.ollamaModel || 'qwen2.5vl:3b');
-  }, [isOpen, settings.geminiApiKey, settings.ollamaUrl, settings.ollamaModel]);
+    fetchServerMentorStatus().then((st) => setServerStatus(st));
+  }, [
+    isOpen,
+    settings.geminiApiKey,
+    settings.claudeBaseUrl,
+    settings.ollamaUrl,
+    settings.ollamaModel,
+  ]);
 
   if (!isOpen) return null;
+
+  const activeProvider: 'anthropic' | 'gemini' | null =
+    detectKeyProvider(apiKeyInput) ?? serverStatus?.provider ?? null;
+  const isAnthropicActive = activeProvider === 'anthropic';
+  const modelOptions = isAnthropicActive
+    ? FAST_CLAUDE_MODEL_OPTIONS
+    : FAST_CLOUD_MODEL_OPTIONS;
+  const effectivePreferredModel = isAnthropicActive
+    ? settings.preferredModel?.startsWith('claude-')
+      ? settings.preferredModel
+      : 'claude-haiku-4-5-20251001'
+    : settings.preferredModel && !settings.preferredModel.startsWith('claude-')
+      ? settings.preferredModel
+      : 'gemini-2.5-flash';
 
   const updateSetting = async (patch: Partial<AppSettings>) => {
     await db.settings.update('singleton', patch);
     if (
       'geminiApiKey' in patch ||
+      'claudeBaseUrl' in patch ||
       'preferredModel' in patch ||
       'useServerProxy' in patch ||
       'ollamaEnabled' in patch ||
@@ -93,41 +124,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSaveKey = async () => {
     const cleanKey = apiKeyInput.trim();
-    const shouldUpgradeLegacyModel =
-      !settings.preferredModel || settings.preferredModel === 'gemini-4-hydrogen';
+    const cleanBaseUrl = claudeBaseUrlInput.trim() || 'https://api.mwapi.dev';
+    const resolvedProvider =
+      detectKeyProvider(cleanKey) ?? serverStatus?.provider ?? 'anthropic';
+    const nextModel =
+      resolvedProvider === 'anthropic'
+        ? settings.preferredModel?.startsWith('claude-')
+          ? settings.preferredModel
+          : 'claude-haiku-4-5-20251001'
+        : settings.preferredModel && !settings.preferredModel.startsWith('claude-')
+          ? settings.preferredModel
+          : 'gemini-2.5-flash';
+
     await updateSetting({
       geminiApiKey: cleanKey,
-      ...(cleanKey ? { ollamaEnabled: false } : {}),
-      ...(shouldUpgradeLegacyModel ? { preferredModel: 'gemini-2.5-flash' } : {}),
+      claudeBaseUrl: cleanBaseUrl,
+      preferredModel: nextModel,
+      ...(cleanKey || serverStatus?.configured ? { ollamaEnabled: false } : {}),
     });
     resetFreeTierModelCooldowns();
     setRefreshTick((t) => t + 1);
     notify(
       cleanKey
-        ? 'API key saved · Fast Cloud Gemini active.'
-        : 'API key cleared.'
+        ? resolvedProvider === 'anthropic'
+          ? 'Claude API key saved locally.'
+          : 'Gemini API key saved locally.'
+        : serverStatus?.configured
+          ? 'Using server .env key automatically.'
+          : 'API key cleared.'
     );
   };
 
   const handleTestGemini = async () => {
     const cleanKey = apiKeyInput.trim();
-    if (cleanKey && cleanKey !== settings.geminiApiKey) {
+    const cleanBaseUrl = claudeBaseUrlInput.trim() || 'https://api.mwapi.dev';
+    if (cleanKey !== settings.geminiApiKey || cleanBaseUrl !== settings.claudeBaseUrl) {
       await updateSetting({
         geminiApiKey: cleanKey,
+        claudeBaseUrl: cleanBaseUrl,
         ollamaEnabled: false,
       });
     }
     setIsTestingGemini(true);
     try {
-      const targetModel =
-        !settings.preferredModel || settings.preferredModel === 'gemini-4-hydrogen'
-          ? 'gemini-2.5-flash'
-          : settings.preferredModel;
-      const result = await testGeminiConnection(cleanKey, targetModel);
+      const result = await testGeminiConnection(
+        cleanKey,
+        effectivePreferredModel,
+        cleanBaseUrl
+      );
       setGeminiTestResult(result);
       if (result.ok && result.activeModel) {
         await updateSetting({
           geminiApiKey: cleanKey,
+          claudeBaseUrl: cleanBaseUrl,
           preferredModel: result.activeModel,
           ollamaEnabled: false,
         });
@@ -242,7 +291,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="button"
                 onClick={() => {
                   updateSetting({ ollamaEnabled: false });
-                  notify('Switched to Fast Cloud Gemini.');
+                  notify('Switched to Fast Cloud AI.');
                 }}
                 className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-[11px] font-semibold transition ${
                   !settings.ollamaEnabled
@@ -251,7 +300,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }`}
               >
                 <Cloud className="h-3.5 w-3.5" />
-                <span>Cloud Gemini (Fast)</span>
+                <span>Cloud AI (Fast)</span>
               </button>
               <button
                 type="button"
@@ -279,10 +328,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="flex items-center gap-1.5 font-semibold text-indigo-400">
                     <KeyRound className="h-3.5 w-3.5" />
-                    <span>Google AI Studio Key</span>
+                    <span>
+                      {isAnthropicActive
+                        ? 'Claude API Key (MWAPI)'
+                        : 'Claude / Gemini API Key'}
+                    </span>
                   </span>
                   <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    Fastest Response
+                    {apiKeyInput.trim()
+                      ? isAnthropicActive
+                        ? 'Claude Ready'
+                        : 'Gemini Ready'
+                      : serverStatus?.configured
+                        ? `Server .env ${serverStatus.provider === 'anthropic' ? 'Claude' : 'Gemini'} Active`
+                        : 'Fastest Response'}
                   </span>
                 </div>
 
@@ -295,7 +354,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setApiKeyInput(e.target.value);
                         setGeminiTestResult(null);
                       }}
-                      placeholder="AIzaSy... (comma-separate multiple keys)"
+                      placeholder={
+                        serverStatus?.configured
+                          ? 'Using server .env key (or paste sk-... / AIzaSy... override)'
+                          : 'sk-... (Claude/MWAPI) or AIzaSy... (Gemini)'
+                      }
                       className={`h-8 w-full rounded-lg border pr-8 pl-2.5 text-xs outline-none ${
                         isDarkUi
                           ? 'border-white/[0.08] bg-white/[0.03] text-slate-100 focus:border-indigo-500'
@@ -334,6 +397,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
 
+                {isAnthropicActive && (
+                  <input
+                    type="text"
+                    value={claudeBaseUrlInput}
+                    onChange={(e) => setClaudeBaseUrlInput(e.target.value)}
+                    onBlur={() =>
+                      updateSetting({
+                        claudeBaseUrl: claudeBaseUrlInput.trim() || 'https://api.mwapi.dev',
+                      })
+                    }
+                    placeholder="https://api.mwapi.dev"
+                    className={`h-7 w-full rounded-lg border px-2.5 text-[11px] outline-none ${
+                      isDarkUi
+                        ? 'border-white/[0.08] bg-white/[0.03] text-slate-200 focus:border-indigo-500'
+                        : 'border-slate-300 bg-slate-50 text-slate-900 focus:border-indigo-500'
+                    }`}
+                  />
+                )}
+
                 {geminiTestResult && (
                   <div
                     className={`rounded-lg border px-2.5 py-1.5 text-[10px] font-medium ${
@@ -362,11 +444,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="text-[11px] font-medium">
                         Active Model:{' '}
                         <code className="text-indigo-400">
-                          {getActiveFreeModelName(settings.preferredModel)}
+                          {getActiveFreeModelName(effectivePreferredModel, activeProvider)}
                         </code>
                       </div>
                       <div className="mt-0.5 text-[10px] opacity-55">
-                        Direct single-shot Flash inference with auto-rotation fallback.
+                        {isAnthropicActive
+                          ? 'Auto-failover across Claude Haiku 4.5, Sonnet 4.6 & Opus 4.6.'
+                          : 'Direct single-shot Flash inference with auto-rotation fallback.'}
                       </div>
                     </div>
                     <button
@@ -381,7 +465,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   <select
-                    value={settings.preferredModel || 'gemini-2.5-flash'}
+                    value={effectivePreferredModel}
                     onChange={(e) => {
                       updateSetting({ preferredModel: e.target.value });
                       resetFreeTierModelCooldowns();
@@ -394,17 +478,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         : 'border-slate-300 bg-white text-slate-900 focus:border-indigo-500'
                     }`}
                   >
-                    {FAST_CLOUD_MODEL_OPTIONS.map((opt) => (
+                    {modelOptions.map((opt) => (
                       <option key={opt.id} value={opt.id}>
                         {opt.label}
                       </option>
                     ))}
-                    {settings.preferredModel &&
-                      !FAST_CLOUD_MODEL_OPTIONS.some(
-                        (opt) => opt.id === settings.preferredModel
-                      ) && (
-                        <option value={settings.preferredModel}>
-                          {settings.preferredModel}
+                    {effectivePreferredModel &&
+                      !modelOptions.some((opt) => opt.id === effectivePreferredModel) && (
+                        <option value={effectivePreferredModel}>
+                          {effectivePreferredModel}
                         </option>
                       )}
                   </select>

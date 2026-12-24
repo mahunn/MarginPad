@@ -148,6 +148,12 @@ export const FREE_TIER_MODEL_WATERFALL = [
   'gemma-4-26b-a4b-it',
 ] as const;
 
+export const CLAUDE_MODEL_WATERFALL = [
+  'claude-haiku-4-5-20251001',
+  'claude-sonnet-4-6',
+  'claude-opus-4-6',
+] as const;
+
 export const FAST_CLOUD_MODEL_OPTIONS = [
   { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Fast & Accurate)' },
   { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Ultra Fast)' },
@@ -156,25 +162,99 @@ export const FAST_CLOUD_MODEL_OPTIONS = [
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
 ] as const;
 
-const COOLDOWN_STORAGE_KEY = 'notepad_ai_free_model_cooldowns_v1';
-let lastActiveFreeModel: string = FREE_TIER_MODEL_WATERFALL[0];
+export const FAST_CLAUDE_MODEL_OPTIONS = [
+  { id: 'claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5 (Fastest)' },
+  { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6 (Best Math & Vision)' },
+  { id: 'claude-opus-4-6', label: 'Claude Opus 4.6 (Deep Reasoning)' },
+] as const;
 
-function buildModelCandidates(preferredModel?: string): string[] {
-  const preferred = preferredModel?.trim();
-  return preferred
+const CLAUDE_DEFAULT_BASE_URL = 'https://api.mwapi.dev';
+const COOLDOWN_STORAGE_KEY = 'notepad_ai_free_model_cooldowns_v1';
+let lastActiveFreeModel: string = CLAUDE_MODEL_WATERFALL[0];
+
+export function detectKeyProvider(rawKey?: string): 'anthropic' | 'gemini' | null {
+  const firstKey = (rawKey || '')
+    .split(',')
+    .map((k) => k.trim())
+    .find(Boolean);
+  if (!firstKey) return null;
+  return firstKey.startsWith('sk-') ? 'anthropic' : 'gemini';
+}
+
+export interface ServerMentorStatus {
+  configured: boolean;
+  provider: 'anthropic' | 'gemini' | null;
+  baseUrl: string | null;
+  defaultModel: string;
+}
+
+let cachedServerStatus: { value: ServerMentorStatus; fetchedAt: number } | null = null;
+
+export async function fetchServerMentorStatus(force = false): Promise<ServerMentorStatus> {
+  const now = Date.now();
+  if (!force && cachedServerStatus && now - cachedServerStatus.fetchedAt < 30_000) {
+    return cachedServerStatus.value;
+  }
+  try {
+    const resp = await fetchWithTimeout('/api/mentor', { method: 'GET' }, 2500);
+    if (resp.ok) {
+      const data = (await resp.json()) as Partial<ServerMentorStatus>;
+      const val: ServerMentorStatus = {
+        configured: Boolean(data.configured),
+        provider:
+          data.provider === 'anthropic' || data.provider === 'gemini'
+            ? data.provider
+            : null,
+        baseUrl: typeof data.baseUrl === 'string' ? data.baseUrl : null,
+        defaultModel:
+          typeof data.defaultModel === 'string'
+            ? data.defaultModel
+            : 'claude-haiku-4-5-20251001',
+      };
+      cachedServerStatus = { value: val, fetchedAt: now };
+      return val;
+    }
+  } catch {
+    // ignore in offline/APK context
+  }
+  const fallback: ServerMentorStatus = {
+    configured: false,
+    provider: null,
+    baseUrl: null,
+    defaultModel: 'claude-haiku-4-5-20251001',
+  };
+  cachedServerStatus = { value: fallback, fetchedAt: now };
+  return fallback;
+}
+
+function buildModelCandidates(
+  preferredModel?: string,
+  provider?: 'anthropic' | 'gemini' | null
+): string[] {
+  const preferred = preferredModel?.trim() || '';
+  if (provider === 'anthropic' || (!provider && preferred.startsWith('claude-'))) {
+    return preferred.startsWith('claude-')
+      ? [preferred, ...CLAUDE_MODEL_WATERFALL.filter((m) => m !== preferred)]
+      : [...CLAUDE_MODEL_WATERFALL];
+  }
+  return preferred && !preferred.startsWith('claude-')
     ? [preferred, ...FREE_TIER_MODEL_WATERFALL.filter((m) => m !== preferred)]
     : [...FREE_TIER_MODEL_WATERFALL];
 }
 
-export function getActiveFreeModelName(preferredModel?: string): string {
+export function getActiveFreeModelName(
+  preferredModel?: string,
+  provider?: 'anthropic' | 'gemini' | null
+): string {
   const cooldowns = loadModelCooldowns();
   const now = Date.now();
-  for (const model of buildModelCandidates(preferredModel)) {
+  const candidates = buildModelCandidates(preferredModel, provider);
+  for (const model of candidates) {
     if (!cooldowns[model] || cooldowns[model] <= now) {
       return model;
     }
   }
-  return lastActiveFreeModel;
+  return candidates[0] ?? lastActiveFreeModel;
 }
 
 export function resetFreeTierModelCooldowns(): void {
@@ -215,6 +295,7 @@ const PROXY_TIMEOUT_MS = 30_000;
 export interface GeminiConnectionResult {
   ok: boolean;
   activeModel: string;
+  provider?: 'anthropic' | 'gemini';
   latencyMs: number;
   message: string;
 }
@@ -237,9 +318,11 @@ function getSnapshotCacheKey(snapshot: ClusteredSnapshot, settings: AppSettings)
   const clusterPart = snapshot.clusters
     .map((c) => `${c.stepId}:${c.strokeIds.join(',')}:${c.bbox.map((n) => Math.round(n)).join(',')}`)
     .join('|');
+  const trimmedKey = settings.geminiApiKey.trim();
+  const keySig = trimmedKey ? `${detectKeyProvider(trimmedKey)}:${trimmedKey.slice(-6)}` : 'server';
   const providerPart = settings.ollamaEnabled
     ? `ollama:${normalizeOllamaUrl(settings.ollamaUrl)}:${(settings.ollamaModel || OLLAMA_DEFAULT_MODEL).trim()}`
-    : `cloud:${Boolean(settings.geminiApiKey.trim())}:${settings.preferredModel || ''}:${Boolean(settings.useServerProxy)}`;
+    : `cloud:${keySig}:${settings.preferredModel || ''}:${Boolean(settings.useServerProxy)}`;
   return `${providerPart}::${clusterPart}::ctx=${snapshot.nearbyTextContext}`;
 }
 
@@ -434,27 +517,197 @@ async function callViaGenerateContent(params: {
   return cleanJsonOutput(response.text ?? '{}');
 }
 
+function normalizeClaudeBaseUrl(raw?: string): string {
+  const trimmed = (raw || CLAUDE_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  if (!trimmed) return CLAUDE_DEFAULT_BASE_URL;
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+async function callDirectAnthropic(params: {
+  apiKey: string;
+  baseUrl?: string;
+  model: string;
+  systemInstruction: string;
+  input: unknown;
+  schema: Record<string, unknown>;
+  ping?: boolean;
+}): Promise<string> {
+  const baseUrl = normalizeClaudeBaseUrl(params.baseUrl);
+  const content: any[] = [];
+
+  if (params.ping) {
+    content.push({ type: 'text', text: 'Reply OK' });
+  } else if (Array.isArray(params.input)) {
+    for (const item of params.input as any[]) {
+      if (item && item.type === 'image' && item.data) {
+        content.push({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: item.mime_type || 'image/png',
+            data: item.data,
+          },
+        });
+      } else if (item && item.text) {
+        content.push({ type: 'text', text: String(item.text) });
+      }
+    }
+  } else {
+    content.push({ type: 'text', text: String(params.input ?? '') });
+  }
+
+  const systemPrompt = params.ping
+    ? 'Reply OK.'
+    : `${params.systemInstruction}\n\nRespond ONLY with raw valid JSON (no markdown code fences, no extra prose) matching this JSON schema:\n${JSON.stringify(params.schema || {})}`;
+
+  const resp = await fetchWithTimeout(
+    `${baseUrl}/v1/messages`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': params.apiKey,
+        Authorization: `Bearer ${params.apiKey}`,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: params.model,
+        max_tokens: params.ping ? 16 : 900,
+        temperature: params.ping ? 0 : 0.1,
+        system: systemPrompt,
+        messages: [{ role: 'user', content }],
+      }),
+    },
+    PROXY_TIMEOUT_MS
+  );
+
+  const data = (await resp.json().catch(() => null)) as any;
+  if (!resp.ok || data?.error) {
+    const status = Number(data?.error?.status) || (resp.ok ? 502 : resp.status) || 502;
+    const msg =
+      data?.error?.message || data?.message || `Claude HTTP ${status}`;
+    throw new Error(`${status}: ${msg}`);
+  }
+
+  if (params.ping) return 'OK';
+  const blocks = Array.isArray(data?.content) ? data.content : [];
+  const text = blocks
+    .filter((b: any) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b: any) => b.text)
+    .join('\n');
+  return cleanJsonOutput(text || '{}');
+}
+
 export async function testGeminiConnection(
   rawApiKey: string,
-  preferredModel?: string
+  preferredModel?: string,
+  claudeBaseUrl?: string
 ): Promise<GeminiConnectionResult> {
-  const keys = rawApiKey
+  const firstKey = rawApiKey
     .split(',')
     .map((k) => k.trim())
-    .filter(Boolean);
-  if (keys.length === 0) {
+    .find(Boolean) || '';
+
+  const serverStatus = !firstKey ? await fetchServerMentorStatus(true) : null;
+  const activeProvider: 'anthropic' | 'gemini' | null = firstKey
+    ? detectKeyProvider(firstKey)
+    : serverStatus?.provider ?? null;
+
+  if (!firstKey && !serverStatus?.configured) {
     return {
       ok: false,
       activeModel: '',
       latencyMs: 0,
-      message: 'Paste a Google AI Studio key first.',
+      message: 'Paste your Claude (sk-...) or Gemini (AIza...) key first.',
     };
   }
 
-  const ai = new GoogleGenAI({ apiKey: keys[0], apiVersion: 'v1beta' });
-  const candidates = buildModelCandidates(preferredModel).slice(0, 4);
-  let lastMsg = 'Unable to reach Gemini API.';
+  const candidates = buildModelCandidates(preferredModel, activeProvider).slice(0, 3);
+  let lastMsg = 'Unable to reach AI API.';
 
+  // 1. Test Anthropic/MWAPI or Server Proxy via /api/mentor (with direct fallback for sk- keys)
+  if (activeProvider === 'anthropic' || !firstKey) {
+    for (const model of candidates) {
+      const t0 = performance.now();
+      try {
+        const resp = await fetchWithTimeout(
+          '/api/mentor',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(firstKey ? { apiKey: firstKey } : {}),
+              ...(claudeBaseUrl ? { claudeBaseUrl } : {}),
+              ...(activeProvider ? { provider: activeProvider } : {}),
+              model,
+              ping: true,
+            }),
+          },
+          15_000
+        );
+        const payload = (await resp.json().catch(() => ({}))) as {
+          error?: string;
+          message?: string;
+          model?: string;
+          provider?: 'anthropic' | 'gemini';
+        };
+        if (resp.ok) {
+          const latencyMs = Math.round(performance.now() - t0);
+          const resolvedModel = payload.model || model;
+          const resolvedProvider = payload.provider || activeProvider || 'anthropic';
+          return {
+            ok: true,
+            activeModel: resolvedModel,
+            provider: resolvedProvider,
+            latencyMs,
+            message: `Connected (${resolvedProvider === 'anthropic' ? 'Claude' : 'Gemini'}) · ${resolvedModel} (${latencyMs}ms)`,
+          };
+        }
+        if ((resp.status === 404 || resp.status === 405) && firstKey.startsWith('sk-')) {
+          await callDirectAnthropic({
+            apiKey: firstKey,
+            baseUrl: claudeBaseUrl,
+            model,
+            systemInstruction: '',
+            input: '',
+            schema: {},
+            ping: true,
+          });
+          const latencyMs = Math.round(performance.now() - t0);
+          return {
+            ok: true,
+            activeModel: model,
+            provider: 'anthropic',
+            latencyMs,
+            message: `Connected (Claude) · ${model} (${latencyMs}ms)`,
+          };
+        }
+        lastMsg = payload.message || payload.error || `HTTP ${resp.status}`;
+        if (/invalid api key|unauthorized|401|api_key_invalid/i.test(lastMsg)) {
+          return {
+            ok: false,
+            activeModel: '',
+            provider: activeProvider ?? undefined,
+            latencyMs: Math.round(performance.now() - t0),
+            message: `Invalid API key: ${lastMsg}`,
+          };
+        }
+      } catch (err: unknown) {
+        lastMsg = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    return {
+      ok: false,
+      activeModel: '',
+      provider: activeProvider ?? undefined,
+      latencyMs: 0,
+      message: `API check failed: ${lastMsg.slice(0, 140)}`,
+    };
+  }
+
+  // 2. Direct Google AI Studio check when an AIza... key is supplied
+  const ai = new GoogleGenAI({ apiKey: firstKey, apiVersion: 'v1beta' });
   for (const model of candidates) {
     const t0 = performance.now();
     try {
@@ -472,8 +725,9 @@ export async function testGeminiConnection(
       return {
         ok: true,
         activeModel: model,
+        provider: 'gemini',
         latencyMs,
-        message: `Connected · ${model} (${latencyMs}ms)`,
+        message: `Connected (Gemini) · ${model} (${latencyMs}ms)`,
       };
     } catch (err: unknown) {
       lastMsg = err instanceof Error ? err.message : String(err);
@@ -481,6 +735,7 @@ export async function testGeminiConnection(
         return {
           ok: false,
           activeModel: '',
+          provider: 'gemini',
           latencyMs: Math.round(performance.now() - t0),
           message: 'Invalid Gemini API key — verify key in Google AI Studio.',
         };
@@ -491,6 +746,7 @@ export async function testGeminiConnection(
   return {
     ok: false,
     activeModel: '',
+    provider: 'gemini',
     latencyMs: 0,
     message: `Gemini check failed: ${lastMsg.slice(0, 120)}`,
   };
@@ -510,7 +766,56 @@ async function singleModelCall(params: {
 }): Promise<string> {
   const trimmedKey = params.settings.geminiApiKey.trim();
 
-  // 1. Direct BYOK call when user has saved their own Google AI Studio key locally
+  // 1a. Claude / Anthropic-compatible key (sk-...) — prefer /api/mentor to avoid browser CORS, with direct fallback for APK
+  if (trimmedKey.startsWith('sk-')) {
+    try {
+      const resp = await fetchWithTimeout(
+        '/api/mentor',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            apiKey: trimmedKey,
+            claudeBaseUrl: params.settings.claudeBaseUrl || CLAUDE_DEFAULT_BASE_URL,
+            provider: 'anthropic',
+            model: params.model,
+            systemInstruction: params.systemInstruction,
+            input: params.input,
+            responseFormat: params.responseFormat,
+          }),
+        },
+        PROXY_TIMEOUT_MS
+      );
+
+      if (resp.ok) {
+        const data = (await resp.json()) as { outputText?: string };
+        return cleanJsonOutput(data.outputText ?? '{}');
+      }
+
+      if (resp.status !== 404 && resp.status !== 405 && resp.status !== 501) {
+        const errPayload = await resp.json().catch(() => ({}));
+        throw new Error(
+          `${resp.status}: ${errPayload?.message || errPayload?.error || `HTTP_${resp.status}`}`
+        );
+      }
+    } catch (proxyErr: unknown) {
+      if (proxyErr instanceof Error && /^\d{3}:/.test(proxyErr.message)) {
+        throw proxyErr;
+      }
+      // Proxy unavailable (e.g. offline static host / Android APK): fall back to direct Anthropic endpoint
+    }
+
+    return await callDirectAnthropic({
+      apiKey: trimmedKey,
+      baseUrl: params.settings.claudeBaseUrl,
+      model: params.model,
+      systemInstruction: params.systemInstruction,
+      input: params.input,
+      schema: params.schema,
+    });
+  }
+
+  // 1b. Direct BYOK call when user has saved their own Google AI Studio key locally
   if (trimmedKey) {
     const ai = new GoogleGenAI({ apiKey: trimmedKey, apiVersion: 'v1beta' });
     try {
@@ -523,7 +828,6 @@ async function singleModelCall(params: {
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      // Only try interactions.create for experimental gemini-4-* aliases that aren't 404/auth/429
       if (
         params.model.startsWith('gemini-4-') &&
         !/404|not found|invalid model|429|rate limit|quota|resource_exhausted|api_key_invalid|invalid api key/i.test(msg)
@@ -541,7 +845,7 @@ async function singleModelCall(params: {
     }
   }
 
-  // 2. Otherwise call the /api/mentor serverless proxy (Vite dev middleware or Cloudflare Pages Function)
+  // 2. Otherwise call the /api/mentor serverless proxy (reads .env ANTHROPIC_API_KEY or GEMINI_API_KEY)
   if (!params.settings.useServerProxy) {
     throw new Error('NO_API_KEY');
   }
@@ -554,6 +858,9 @@ async function singleModelCall(params: {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          ...(params.settings.claudeBaseUrl
+            ? { claudeBaseUrl: params.settings.claudeBaseUrl }
+            : {}),
           model: params.model,
           systemInstruction: params.systemInstruction,
           input: params.input,
@@ -572,7 +879,7 @@ async function singleModelCall(params: {
     throw new Error(
       code === 'NO_SERVER_KEY' || resp.status === 404 || resp.status === 405
         ? 'NO_API_KEY'
-        : errPayload?.message || code
+        : `${resp.status}: ${errPayload?.message || code}`
     );
   }
 
@@ -694,18 +1001,24 @@ async function invokeGeminiInteraction(params: {
     schema: params.schema,
   };
 
-  // Support comma-separated multiple free Google AI Studio API keys
+  // Support comma-separated multiple API keys (Claude sk-... or Google AIza...)
   const rawKeys = params.settings.geminiApiKey
     .split(',')
     .map((k) => k.trim())
     .filter(Boolean);
   const keyPool = rawKeys.length > 0 ? rawKeys : [''];
 
+  let providerHint: 'anthropic' | 'gemini' | null = detectKeyProvider(keyPool[0]);
+  if (!providerHint && params.settings.useServerProxy) {
+    const serverStatus = await fetchServerMentorStatus();
+    providerHint = serverStatus.provider;
+  }
+
   const cooldowns = loadModelCooldowns();
   const now = Date.now();
-  const baseModels = buildModelCandidates(params.settings.preferredModel);
+  const baseModels = buildModelCandidates(params.settings.preferredModel, providerHint);
 
-  // Order models: available free models first (in quality order), followed by any whose short cooldown is closest to expiring
+  // Order models: available models first (in speed/quality order), followed by any whose short cooldown is closest to expiring
   const availableModels = baseModels.filter(
     (m) => !cooldowns[m] || cooldowns[m] <= now
   );
@@ -733,7 +1046,10 @@ async function invokeGeminiInteraction(params: {
         lastError = err;
         const msg = err instanceof Error ? err.message : String(err);
 
-        if (msg === 'NO_API_KEY' || /api_key_invalid|invalid api key/i.test(msg)) {
+        if (
+          msg === 'NO_API_KEY' ||
+          /api_key_invalid|invalid api key|unauthorized|401:/i.test(msg)
+        ) {
           if (keyPool.length > 1) continue;
           if (msg === 'NO_API_KEY' && ollamaErr) {
             throw ollamaErr;
@@ -745,14 +1061,16 @@ async function invokeGeminiInteraction(params: {
           continue;
         }
 
+        const isClaude = model.startsWith('claude-');
         const isZeroFreeTier = /limit:\s*0\b/i.test(msg);
         const isDailyQuotaExhausted =
           /requests per day|per day on free tier|retry in\s+\d+h/i.test(msg);
         const isModelUnavailable = /404|not found|not supported|invalid model/i.test(msg);
-        const isMinuteRateLimit = /429|rate limit|quota|resource_exhausted/i.test(msg);
+        const isTransientRelayError =
+          /429|502|503|rate limit|quota|resource_exhausted|accounts exhausted|upstream provider/i.test(msg);
 
         if (isZeroFreeTier || isModelUnavailable) {
-          setModelCooldown(model, 12 * 60 * 60 * 1000);
+          setModelCooldown(model, isClaude ? 5 * 60 * 1000 : 12 * 60 * 60 * 1000);
           break;
         }
 
@@ -761,13 +1079,13 @@ async function invokeGeminiInteraction(params: {
           break;
         }
 
-        if (isMinuteRateLimit) {
-          const delayMs = parseRetryDelayMs(msg);
+        if (isTransientRelayError) {
+          const delayMs = isClaude ? 15_000 : parseRetryDelayMs(msg);
           setModelCooldown(model, delayMs);
           break;
         }
 
-        setModelCooldown(model, 60 * 1000);
+        setModelCooldown(model, isClaude ? 15_000 : 60_000);
         break;
       }
     }

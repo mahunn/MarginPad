@@ -19,7 +19,8 @@ export function uid(prefix = 'id'): string {
 export const DEFAULT_SETTINGS: AppSettings = {
   id: 'singleton',
   geminiApiKey: '',
-  preferredModel: 'gemini-2.5-flash',
+  claudeBaseUrl: 'https://api.mwapi.dev',
+  preferredModel: 'claude-haiku-4-5-20251001',
   useServerProxy: true,
   ollamaEnabled: false,
   ollamaUrl: 'http://192.168.1.92:11434',
@@ -111,8 +112,11 @@ async function runEnsureInitialized(): Promise<string> {
     await db.settings.put(DEFAULT_SETTINGS);
   } else {
     const patch: Partial<AppSettings> = {};
-    if (!existingSettings.preferredModel) {
-      patch.preferredModel = 'gemini-2.5-flash';
+    if (!existingSettings.preferredModel || existingSettings.preferredModel === 'gemini-4-hydrogen') {
+      patch.preferredModel = 'claude-haiku-4-5-20251001';
+    }
+    if (!existingSettings.claudeBaseUrl) {
+      patch.claudeBaseUrl = 'https://api.mwapi.dev';
     }
     if (existingSettings.ollamaUrl === undefined) {
       patch.ollamaEnabled = false;

@@ -158,6 +158,7 @@ export interface MistakePattern {
 export interface AppSettings {
   id: string; // 'singleton'
   geminiApiKey: string;
+  claudeBaseUrl?: string;
   preferredModel: string;
   useServerProxy: boolean;
   ollamaEnabled?: boolean;

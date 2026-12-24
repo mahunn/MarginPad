@@ -309,7 +309,7 @@ export const App: React.FC = () => {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg === 'NO_API_KEY') {
           if (!isAutoPause) {
-            showToast('Add your Google AI Studio key in Settings');
+            showToast('Add your Claude or Gemini API key in Settings');
             setSettingsOpen(true);
           }
         } else if (!isAutoPause) {
